@@ -11,7 +11,7 @@ export default function PdfToolsPage() {
             PDF & Document Tools
           </h1>
           <p className="text-sm text-slate-500 max-w-lg mx-auto">
-            Extract high-quality images from PDFs or combine multiple images into a single document entirely in your browser.
+            Compress PDFs losslessly, organize pages, and export to Word, Excel, or images in your browser.
           </p>
         </header>
 

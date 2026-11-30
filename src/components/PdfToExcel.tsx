@@ -17,6 +17,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import CustomDropdown from '@/components/CustomDropdown'
+import { ocrQuality, ocrWords, type OcrWord as OCRWord } from './scanOcr'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import type { Worker } from 'tesseract.js'
 import type { ISectionOptions } from 'docx'
@@ -267,32 +268,6 @@ function estimatedHeight(section:TextSection,width:number,ctx:CanvasRenderingCon
   return height
 }
 
-type OCRWord={text:string;confidence:number;x:number;y:number;width:number;height:number;line:string;paragraph?:string}
-function ocrWords(data:import('tesseract.js').Page):OCRWord[]{
-  const words:OCRWord[]=[]
-  let paragraph=0,line=0
-  for(const block of data.blocks??[])for(const par of block.paragraphs){
-    const pid=String(paragraph++)
-    for(const row of par.lines){const lid=String(line++);for(const word of row.words){
-      const b=word.bbox
-      if(word.text.trim()&&b.x1>b.x0&&b.y1>b.y0)words.push({text:word.text,confidence:word.confidence,x:b.x0,y:b.y0,width:b.x1-b.x0,height:b.y1-b.y0,line:lid,paragraph:pid})
-    }}
-  }
-  // Some outputs contain TSV word geometry without the nested blocks tree.
-  if(!words.length&&data.tsv){
-    for(const row of data.tsv.split(/\r?\n/).slice(1)){
-      const c=row.split('\t');if(c.length<12||c[0]!=='5')continue
-      const [x,y,width,height,confidence]=c.slice(6,11).map(Number),text=c.slice(11).join('\t').trim()
-      if(text&&[x,y,width,height,confidence].every(Number.isFinite)&&width>0&&height>0)words.push({text,confidence,x,y,width,height,line:c.slice(1,5).join('-'),paragraph:c.slice(1,4).join('-')})
-    }
-  }
-  return words
-}
-function ocrQuality(words:OCRWord[]):number {
-  // Compare recognition evidence, not just average confidence (which favours
-  // a single easy word). This heuristic is not a correctness guarantee.
-  return words.reduce((n,w)=>n+Math.min(30,(w.text.match(/[\p{L}\p{N}]/gu)??[]).length)*Math.pow(Math.max(0,w.confidence)/100,2),0)
-}
 function weakOCR(words:OCRWord[]):boolean {
   return words.length<10||words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)<78||words.filter(w=>w.confidence<70).length/Math.max(1,words.length)>.35
 }

@@ -3,9 +3,10 @@
 import { useState } from 'react'
 import dynamic from 'next/dynamic'
 import CustomDropdown from '@/components/CustomDropdown'
+import FileUploader from '@/components/FileUploader'
+import { isPdfUpload } from '@/components/editorUploads'
 
 // Dynamically import heavy, browser-only components to completely bypass SSR build crashes
-const FileUploader = dynamic(() => import('@/components/FileUploader'), { ssr: false })
 const PhotoEditor = dynamic(() => import('@/components/PhotoEditor'), { ssr: false })
 const PdfEditor = dynamic(() => import('@/components/PdfEditor'), { ssr: false })
 const PdfToExcel = dynamic(() => import('@/components/PdfToExcel'), { ssr: false })
@@ -16,29 +17,39 @@ const PaletteExtractor = dynamic(() => import('@/components/PaletteExtractor'), 
 const BijoyConverter = dynamic(() => import('@/components/bijoy'), { ssr: false })
 const UniversalConverter = dynamic(() => import('@/components/converter'), { ssr: false })
 
-type AppMode = 'image' | 'pdf' | 'batch' | 'ai' | 'qr' | 'palette' | 'pdfToExcel' | 'bijoy' | 'converter'
+type AppMode = 'image' | 'pdf' | 'ai' | 'qr' | 'palette' | 'pdfToExcel' | 'bijoy' | 'converter'
+type ImageWorkspace = { kind: 'single'; file: File } | { kind: 'batch'; files: File[] }
 
 export default function Home() {
-  const [appMode, setAppMode] = useState<AppMode>('image')
-  const [activeFile, setActiveFile] = useState<File | null>(null)
+  const [workspace, setWorkspace] = useState<{ mode: AppMode; pdfFiles?: File[] }>({ mode: 'image' })
+  const appMode = workspace.mode
+  const [imageWorkspace, setImageWorkspace] = useState<ImageWorkspace | null>(null)
 
-  const handleFileSelect = (file: File) => {
-    setActiveFile(file)
+  const setAppMode = (mode: AppMode) => {
+    if (mode !== 'image' && imageWorkspace?.kind === 'batch') setImageWorkspace(null)
+    setWorkspace(current => current.mode === mode ? current : { mode })
   }
 
-  const handleCancel = () => setActiveFile(null)
+  const handleFilesSelect = (files: File[]) => {
+    if (files.some(isPdfUpload)) {
+      setWorkspace({ mode: 'pdf', pdfFiles: files })
+    } else {
+      setImageWorkspace(files.length === 1 ? { kind: 'single', file: files[0] } : { kind: 'batch', files })
+    }
+  }
+
+  const handleCancel = () => setImageWorkspace(null)
 
   const handleComplete = (finalImageUrl: string) => {
     const link = document.createElement('a')
     link.href = finalImageUrl
     link.download = `zsconverter-output-${Date.now()}.png`
     link.click()
-    setActiveFile(null)
+    handleCancel()
   }
 
   const navOptions = [
     { value: 'image', label: 'Single Image' },
-    { value: 'batch', label: 'Batch Processor' },
     { value: 'pdf', label: 'PDF Tools' },
     { value: 'bijoy', label: 'Unicode / Bijoy' },
     { value: 'converter', label: 'Converter' },
@@ -78,6 +89,7 @@ export default function Home() {
                 value={appMode}
                 onChange={(val) => setAppMode(val as AppMode)}
                 options={navOptions}
+                ariaLabel="Tools menu"
                 direction="down"
               />
             </div>
@@ -89,12 +101,6 @@ export default function Home() {
                 className={`flex-shrink-0 px-4 py-2 text-xs font-bold uppercase tracking-widest rounded transition-all whitespace-nowrap ${appMode === 'image' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
               >
                 Single Image
-              </button>
-              <button 
-                onClick={() => setAppMode('batch')} 
-                className={`flex-shrink-0 px-4 py-2 text-xs font-bold uppercase tracking-widest rounded transition-all whitespace-nowrap ${appMode === 'batch' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
-              >
-                Multiple Images
               </button>
               <button 
                 onClick={() => setAppMode('pdf')} 
@@ -140,23 +146,33 @@ export default function Home() {
 
         {appMode === 'image' && (
           <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
-            {!activeFile ? (
-              <FileUploader onFileSelect={handleFileSelect} />
-            ) : (
-              <PhotoEditor file={activeFile} onCancel={handleCancel} onComplete={handleComplete} />
+            {!imageWorkspace && (
+              <>
+                <FileUploader onFilesSelect={handleFilesSelect} />
+                <div className="mt-4 flex justify-center">
+                  <button type="button" onClick={() => setImageWorkspace({ kind: 'batch', files: [] })} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:border-[#6384A3]">
+                    Batch image tools
+                  </button>
+                </div>
+              </>
             )}
-          </div>
-        )}
-
-        {appMode === 'batch' && (
-          <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
-            <BatchProcessor />
+            {imageWorkspace?.kind === 'single' && (
+              <PhotoEditor file={imageWorkspace.file} onCancel={handleCancel} onComplete={handleComplete} />
+            )}
+            {imageWorkspace?.kind === 'batch' && (
+              <>
+                <button type="button" onClick={handleCancel} className="mb-3 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:border-[#6384A3]">
+                  Back to file upload
+                </button>
+                <BatchProcessor initialFiles={imageWorkspace.files} />
+              </>
+            )}
           </div>
         )}
 
         {appMode === 'pdf' && (
           <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
-            <PdfEditor />
+            <PdfEditor initialFiles={workspace.pdfFiles} />
           </div>
         )}
 

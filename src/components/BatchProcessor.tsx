@@ -6,6 +6,7 @@ import JSZip from 'jszip'
 import { Settings2, UploadCloud, Layers, Eraser, Trash2, Maximize, X, Download, Eye, Loader2, FileArchive } from 'lucide-react'
 import { removeBackground, Config } from '@imgly/background-removal'
 import CustomDropdown from './CustomDropdown'
+import { imageUploadAccept, normalizeUploadType } from './editorUploads'
 
 const createImage = (url: string): Promise<HTMLImageElement> =>
   new Promise((resolve, reject) => {
@@ -51,8 +52,8 @@ interface ProcessedResult {
   height: number
 }
 
-export default function BatchProcessor() {
-  const [files, setFiles] = useState<File[]>([])
+export default function BatchProcessor({ initialFiles = [] }: { initialFiles?: File[] }) {
+  const [files, setFiles] = useState<File[]>(initialFiles)
   const [isProcessing, setIsProcessing] = useState(false)
   const [progress, setProgress] = useState({ current: 0, total: 0 })
 
@@ -81,12 +82,14 @@ export default function BatchProcessor() {
   const hfCache = useRef<any>(null)
 
   const onDrop = useCallback((acceptedFiles: File[]) => {
-    setFiles(prev => [...prev, ...acceptedFiles])
+    if (!acceptedFiles.length) return
+    setFiles(prev => [...prev, ...acceptedFiles.map(normalizeUploadType)])
   }, [])
   
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop, 
-    accept: { 'image/jpeg': ['.jpg', '.jpeg'], 'image/png': ['.png'], 'image/webp': ['.webp'] }
+    onDrop,
+    disabled: isProcessing,
+    accept: imageUploadAccept
   })
 
   // Clear ZIP download if settings or files change to prevent stale downloads
@@ -325,7 +328,11 @@ export default function BatchProcessor() {
 
         if (blob) {
           const originalName = file.name.substring(0, file.name.lastIndexOf('.')) || file.name
-          zip.file(`${originalName}_zs_converter.${extension}`, blob)
+          let name = `${originalName}_zs_converter.${extension}`
+          for (let number = 2; zip.file(name); number++) {
+            name = `${originalName}_zs_converter_${number}.${extension}`
+          }
+          zip.file(name, await blob.arrayBuffer())
         }
         setProgress({ current: i + 1, total: files.length })
       }

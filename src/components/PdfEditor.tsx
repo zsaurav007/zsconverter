@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useCallback, useEffect, useRef } from 'react'
+import { useState, useCallback, useEffect, useEffectEvent, useRef } from 'react'
 import { useDropzone } from 'react-dropzone'
 import { PDFDocument, degrees } from 'pdf-lib'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
@@ -11,24 +11,32 @@ import { SortableContext, arrayMove, useSortable, rectSortingStrategy } from '@d
 import { CSS } from '@dnd-kit/utilities'
 import { Settings2, Trash2, Eye, Download, RotateCw, RotateCcw, Lock, Unlock, FileText, Type, SlidersHorizontal, X, FileImage, ShieldCheck, Layers, Scissors, Wand2, Hash, Edit3, PenTool, Image as ImageIcon, Sparkles, Move, ChevronLeft, ChevronRight, LayoutGrid, ZoomIn, ZoomOut, Plus, Trash, MoreVertical, CheckCircle2, Undo2, PanelRightClose } from 'lucide-react'
 import CustomDropdown from './CustomDropdown'
+import { compressOriginalPdf, hasSignature, saveLosslessPdf } from './pdfCompression'
+import { editorUploadAccept, editorUploadAcceptAttribute, isPdfUpload, normalizeUploadType } from './editorUploads'
+import type { OcrLanguage, WordOcr } from './scanOcr'
+import { loadPdfJs, pdfAssets } from './pdfRuntime'
+import PdfComparisonDialog, { type Comparison, type ComparisonKind } from './PdfComparisonDialog'
+import type { ScanCompression } from './pdfScanCompression'
 
 // Preserve source bytes independently from disposable preview images.
-type SourceFile = { bytes: Uint8Array; size: number; pdf?: PDFDocumentProxy; native?: PDFDocument };
+type SourceFile = { bytes: Uint8Array; pdf?: PDFDocumentProxy; native?: PDFDocument };
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Operation failed';
 const formatBytes = (n: number) => `${(n / 1048576).toFixed(3)} MiB (${n.toLocaleString()} bytes)`;
 const yieldUI = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-const saveBlob = (blob: Blob, name: string) => {
-  const url = URL.createObjectURL(blob);
+const asPdfBlob = (bytes: Uint8Array) => new Blob([Uint8Array.from(bytes).buffer], { type: 'application/pdf' });
+const encodeCanvas = (canvas: HTMLCanvasElement, type: string, quality?: number) =>
+  new Promise<Blob>((resolve, reject) => canvas.toBlob(
+    blob => blob ? resolve(blob) : reject(new Error('Page image encoding failed.')), type, quality,
+  ));
+const downloadFile = (url: string, name: string) => {
   const link = document.createElement('a'); link.href = url; link.download = name;
   document.body.appendChild(link); link.click(); link.remove();
+};
+const saveBlob = (blob: Blob, name: string) => {
+  const url = URL.createObjectURL(blob);
+  downloadFile(url, name);
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 };
-const pdfAssets = { standardFontDataUrl: '/pdfjs/standard_fonts/', cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, wasmUrl: '/pdfjs/wasm/' };
-let pdfJsPromise: Promise<typeof import('pdfjs-dist')> | undefined;
-const loadPdfJs = () => pdfJsPromise ??= import('pdfjs-dist').then(lib => {
-  lib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
-  return lib;
-});
 
 // --- HELPER FUNCTIONS ---
 const createImage = (url: string): Promise<HTMLImageElement> =>
@@ -152,9 +160,10 @@ type PageItem = {
   id: string; 
   fileId: string;
   fileName: string;
+  fileSize: number;
+  filePageCount: number;
   url: string; 
   originalUrl: string; 
-  isLossless: boolean; 
   rotation: number; 
   fineRotation: number; 
   scale: number;
@@ -300,6 +309,7 @@ function SortablePageItem({ id, url, index, rotation, fineRotation, scale, brigh
           <img 
             src={url} 
             alt={`Page ${index + 1}`} 
+            loading="lazy"
             className="max-w-full max-h-full object-contain pointer-events-none bg-white shadow-sm" 
             style={{ filter: filterStyle || 'none' }}
           />
@@ -402,31 +412,55 @@ type SignatureItem = {
   placements: Record<number, SigPlacement>; 
 }
 
-type PanelId = 'security' | 'overlays' | 'compression' | 'merge' | 'split' | 'enhance' | 'signature' | 'export' | 'page-edit' | null;
+type PanelId = 'security' | 'overlays' | 'compression' | 'merge' | 'split' | 'enhance' | 'ocr' | 'signature' | 'export' | 'page-edit' | null;
 type FullScreenMode = 'edit' | 'preview' | null;
+type ExportFormat = 'pdf' | 'word' | 'excel' | 'images';
 
-export default function PdfEditor() {
+export default function PdfEditor({ initialFiles }: { initialFiles?: File[] }) {
   const sources = useRef(new Map<string, SourceFile>());
   const ownedUrls = useRef(new Set<string>());
+  const pendingInitialFiles = useRef(initialFiles);
+  const mounted = useRef(false);
   const exportCache = useRef<{ key: string; blob: Blob } | null>(null);
-  const [compressionMode, setCompressionMode] = useState<'preserve' | 'image'>('preserve');
-  const [compressionLevel, setCompressionLevel] = useState<'low' | 'medium' | 'high'>('low');
-  const allowRaster = compressionMode === 'image';
-  const [pdfSize, setPdfSize] = useState<{ key: string; bytes: number } | null>(null);
+  const [rasterizeEdits, setRasterizeEdits] = useState(false);
+  const [compressionStrength, setCompressionStrength] = useState(0);
+  const compressionCache = useRef<{ key: string; controller: AbortController; result: Promise<ScanCompression> } | null>(null);
+  const [pdfSize, setPdfSize] = useState<{ key: string; bytes: number; scans: number } | null>(null);
+  const [compressionFailure, setCompressionFailure] = useState<{ key: string; message: string } | null>(null);
   const [numericCells, setNumericCells] = useState(false);
   const [includeReferences, setIncludeReferences] = useState(true);
+  const [ocrMode, setOcrMode] = useState<WordOcr['mode']>('scanned');
+  const [ocrLanguage, setOcrLanguage] = useState<OcrLanguage>('ben+eng');
+  const [cleanWord, setCleanWord] = useState(false);
   const [conversionReport, setConversionReport] = useState<{ key: string; messages: string[] } | null>(null);
   const officeAbort = useRef<AbortController | null>(null);
-  const [outputInfo, setOutputInfo] = useState<{ key: string; bytes: number; name: string } | null>(null);
-  const [measuring, setMeasuring] = useState(false);
+  const [officeRunning, setOfficeRunning] = useState(false);
+  const [comparison, setComparison] = useState<Comparison | null>(null);
+  const comparisonFrame = comparison?.frame;
+  useEffect(() => () => {
+    if (comparisonFrame) {
+      URL.revokeObjectURL(comparisonFrame.before);
+      URL.revokeObjectURL(comparisonFrame.after);
+    }
+  }, [comparisonFrame]);
+  const [outputInfo, setOutputInfo] = useState<{
+    key: string; bytes: number; name: string; url?: string; fileName?: string;
+  } | null>(null);
+  const outputUrl = outputInfo?.url;
+  useEffect(() => () => { if (outputUrl) URL.revokeObjectURL(outputUrl); }, [outputUrl]);
   const busyRef = useRef(false);
   const trackUrl = (blob: Blob) => {
     const url = URL.createObjectURL(blob); ownedUrls.current.add(url); return url;
   };
-  useEffect(() => () => {
-    officeAbort.current?.abort();
-    ownedUrls.current.forEach(url => URL.revokeObjectURL(url));
-    sources.current.forEach(source => { void source.pdf?.destroy(); });
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      officeAbort.current?.abort();
+      compressionCache.current?.controller.abort();
+      ownedUrls.current.forEach(url => URL.revokeObjectURL(url));
+      sources.current.forEach(source => { void source.pdf?.destroy(); });
+    };
   }, []);
   // 1. All State Hooks
   const [pages, setPages] = useState<PageItem[]>([])
@@ -473,20 +507,9 @@ export default function PdfEditor() {
   const rightSideSigRef = useRef<HTMLDivElement>(null)
   const modalSigRef = useRef<HTMLDivElement>(null)
 
-  const enableCompression = allowRaster;
-  const compressionPresets = {
-    low: { quality: 90, ppi: 300, hint: 'Sharper pages · larger file' },
-    medium: { quality: 85, ppi: 200, hint: 'Balanced size and clarity' },
-    high: { quality: 70, ppi: 120, hint: 'Smaller file · less detail' },
-  } as const;
-  const compressionQuality = compressionPresets[compressionLevel].quality;
-  const ppiMode: string = String(compressionPresets[compressionLevel].ppi);
-  const customPPI = 300;
-  const compressionGrayscale = false;
-
   const [cleanWatermarks, setCleanWatermarks] = useState(false)
   const [splitRanges, setSplitRanges] = useState('')
-  const [exportFormat, setExportFormat] = useState('pdf')
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('pdf')
 
   // 2. Derived States
   const sigPageTarget = pages.length > 0 ? (pages[previewPageIndex] || pages[0]) : null
@@ -794,34 +817,42 @@ export default function PdfEditor() {
 
   // 7. Core Features (Drop, Enhance, Background Removal)
   const onDrop = useCallback(async (acceptedFiles: File[]) => {
-    if (acceptedFiles.length === 0 || busyRef.current) return
+    if (acceptedFiles.length === 0 || busyRef.current || !mounted.current) return
+    busyRef.current = true
     setIsProcessing(true)
 
-    if (!originalDocName || originalDocName === 'document') {
-      const firstFileName = acceptedFiles[0].name
-      const baseName = firstFileName.substring(0, firstFileName.lastIndexOf('.')) || firstFileName
-      setOriginalDocName(baseName)
-    }
-    
+    const pendingSources = new Map<string, SourceFile>();
+    const pendingUrls: string[] = [];
+    const previewUrl = (blob: Blob) => {
+      const url = URL.createObjectURL(blob);
+      pendingUrls.push(url);
+      return url;
+    };
+    let committed = false;
     try {
       const newPages: PageItem[] = [];
 
-      for (const file of acceptedFiles) {
+      for (const acceptedFile of acceptedFiles) {
+        if (!mounted.current) return;
+        const file = normalizeUploadType(acceptedFile);
 
         const currentFileId = `file-${Date.now()}-${Math.random().toString(36).substring(7)}`;
 
-        if (file.type === 'application/pdf') {
+        if (isPdfUpload(file)) {
           setLoadingText(`Reading ${file.name}...`)
           await new Promise(r => setTimeout(r, 50))
           const arrayBuffer = await file.arrayBuffer()
           const pdfjsLib = await loadPdfJs()
           const bytes = new Uint8Array(arrayBuffer).slice()
           
+          const loadingTask = pdfjsLib.getDocument({ ...pdfAssets, data: new Uint8Array(arrayBuffer), password: unlockPassword })
           let pdf;
           try {
-            pdf = await pdfjsLib.getDocument({ ...pdfAssets, data: new Uint8Array(arrayBuffer), password: unlockPassword }).promise
-            sources.current.set(currentFileId, { bytes, size: file.size, pdf })
+            pdf = await loadingTask.promise
+            pendingSources.set(currentFileId, { bytes, pdf })
           } catch (e: unknown) {
+            await loadingTask.destroy().catch(() => {});
+            if (!mounted.current) return;
             if (e instanceof Error && e.name === 'PasswordException') {
               alert(`The file ${file.name} is password protected. Enter the password in the 'Security' tab and try again.`)
               continue
@@ -830,6 +861,7 @@ export default function PdfEditor() {
           }
           
           for (let i = 1; i <= pdf.numPages; i++) {
+            if (!mounted.current) return;
             setLoadingText(`Preview ${i}/${pdf.numPages} — original content retained…`)
             await yieldUI()
             const page = await pdf.getPage(i)
@@ -838,50 +870,57 @@ export default function PdfEditor() {
             const viewport = page.getViewport({ scale: Math.min(1.25, 1100 / Math.max(originalViewport.width, originalViewport.height)) })
             const canvas = document.createElement('canvas')
             const context = canvas.getContext('2d')
-            if (!context) continue
+            if (!context) throw new Error('Canvas is unavailable in this browser.')
 
-            canvas.height = viewport.height
-            canvas.width = viewport.width
+            canvas.height = Math.max(1, Math.ceil(viewport.height))
+            canvas.width = Math.max(1, Math.ceil(viewport.width))
 
-            await page.render({ canvas, canvasContext: context, viewport }).promise
-            
-            const objectUrl = await new Promise<string>((resolve) => {
-               canvas.toBlob((blob) => {
-                  if (!blob) throw new Error('Preview encoding failed');
-                  resolve(trackUrl(blob));
-               }, 'image/jpeg', 0.9);
-            });
+            let objectUrl: string;
+            try {
+              await page.render({ canvas, canvasContext: context, viewport }).promise
+              objectUrl = previewUrl(await encodeCanvas(canvas, 'image/jpeg', 0.9));
+            } finally {
+              canvas.width = 0; canvas.height = 0; page.cleanup();
+            }
 
             newPages.push({
               id: `pdf-page-${Date.now()}-${Math.random()}`,
               fileId: currentFileId,
               fileName: file.name,
+              fileSize: file.size, filePageCount: pdf.numPages,
               sourceIndex: i - 1, widthPt: originalViewport.width, heightPt: originalViewport.height,
-              url: objectUrl, originalUrl: objectUrl, isLossless: false,
+              url: objectUrl, originalUrl: objectUrl,
               rotation: 0, fineRotation: 0, scale: 1, brightness: 0, contrast: 0,
               saturation: 0, hue: 0, sepia: 0, grayscale: false, sharpen: 0
             })
-            canvas.width = 0; canvas.height = 0; page.cleanup();
           }
         } else if (file.type.startsWith('image/')) {
           setLoadingText('Adding image...')
           await new Promise(r => setTimeout(r, 50))
-          sources.current.set(currentFileId, { bytes: new Uint8Array(await file.arrayBuffer()), size: file.size })
-          const objectUrl = trackUrl(file)
+          pendingSources.set(currentFileId, { bytes: new Uint8Array(await file.arrayBuffer()) })
+          const objectUrl = previewUrl(file)
           const imageInfo = await createImage(objectUrl)
           newPages.push({
-            id: `image-${file.name}-${Date.now()}`,
+            id: `image-${currentFileId}`,
             fileId: currentFileId,
             fileName: file.name,
+            fileSize: file.size, filePageCount: 1,
             widthPt: imageInfo.width * 0.75, heightPt: imageInfo.height * 0.75,
-            url: objectUrl, originalUrl: objectUrl, isLossless: file.type === 'image/png' || file.type === 'image/webp',
+            url: objectUrl, originalUrl: objectUrl,
             rotation: 0, fineRotation: 0, scale: 1, brightness: 0, contrast: 0,
             saturation: 0, hue: 0, sepia: 0, grayscale: false, sharpen: 0
           })
         }
       }
 
-      if (newPages.length > 0) {
+      if (newPages.length > 0 && mounted.current) {
+        pendingSources.forEach((source, id) => sources.current.set(id, source));
+        pendingUrls.forEach(url => ownedUrls.current.add(url));
+        committed = true;
+        if (!pages.length) {
+          const name = newPages[0].fileName;
+          setOriginalDocName(name.substring(0, name.lastIndexOf('.')) || name);
+        }
         saveHistory();
         setPages(prev => [...prev, ...newPages])
         setShowViewerGrid(true) 
@@ -890,22 +929,34 @@ export default function PdfEditor() {
       }
 
     } catch (error) {
-      alert(errorText(error))
+      if (mounted.current) alert(errorText(error))
     } finally {
-      setIsProcessing(false)
-      setLoadingText('')
+      if (!committed) {
+        pendingUrls.forEach(url => URL.revokeObjectURL(url));
+        await Promise.allSettled([...pendingSources.values()].map(source => source.pdf?.destroy()));
+      }
+      busyRef.current = false
+      if (mounted.current) {
+        setIsProcessing(false)
+        setLoadingText('')
+      }
     }
-  }, [unlockPassword, originalDocName, showToast, saveHistory]);
+  }, [unlockPassword, pages.length, showToast, saveHistory, setIsProcessing, setLoadingText]);
+
+  useEffect(() => {
+    const files = pendingInitialFiles.current;
+    pendingInitialFiles.current = undefined;
+    if (files?.length) void onDrop(files);
+  }, [onDrop]);
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
-    disabled: isProcessing || measuring,
-    accept: { 'application/pdf': ['.pdf'], 'image/jpeg': ['.jpg', '.jpeg'], 'image/png': ['.png'], 'image/webp': ['.webp'] }
+    disabled: isProcessing,
+    accept: editorUploadAccept
   })
 
   const handleRemovePageBg = async (pageId: string, imageUrl: string) => {
     if (!imageUrl) return
-    if (!allowRaster) { alert('Background removal changes pixels and may erase faint digits. Choose “Convert to image & compress” first.'); return; }
     setIsProcessing(true)
     setLoadingText('Removing Background from Page...')
     await new Promise(r => setTimeout(r, 50)) 
@@ -1190,25 +1241,30 @@ export default function PdfEditor() {
 
 
   // 8. Output Core (Exports)
-  const renderPageToCanvas = async (page: PageItem, index: number, forPdf = false, skipSignature = false, overlayOnly = false) => {
+  const renderPageToCanvas = async (
+    page: PageItem, index: number, overlayOnly = false, applyScanFilter = cleanWatermarks, preview = false,
+  ) => {
     let renderUrl = page.url;
     let temporaryUrl: string | undefined;
     if (!overlayOnly && page.sourceIndex !== undefined && page.url === page.originalUrl) {
       const sourcePdf = sources.current.get(page.fileId)?.pdf;
       if (!sourcePdf) throw new Error('Original PDF is unavailable. Reopen the file.');
       const sourcePage = await sourcePdf.getPage(page.sourceIndex + 1);
-      const requestedPPI = forPdf && enableCompression && allowRaster
-        ? (ppiMode === 'custom' ? customPPI : Number(ppiMode)) || 300 : 300;
-      const viewport = sourcePage.getViewport({ scale: requestedPPI / 72 });
-      if (viewport.width * viewport.height > 32000000) throw new Error('This page exceeds the 32 megapixel export limit. Choose a lower PPI.');
+      const sourceSize = sourcePage.getViewport({ scale: 1 });
+      const scale = Math.min(300 / 72, (preview ? 1600 : 8192) / Math.max(sourceSize.width, sourceSize.height),
+        Math.sqrt(31000000 / (sourceSize.width * sourceSize.height)));
+      const viewport = sourcePage.getViewport({ scale });
       const sourceCanvas = document.createElement('canvas');
       sourceCanvas.width = Math.ceil(viewport.width); sourceCanvas.height = Math.ceil(viewport.height);
       const context = sourceCanvas.getContext('2d');
       if (!context) throw new Error('Canvas is unavailable');
-      await sourcePage.render({ canvas: sourceCanvas, canvasContext: context, viewport }).promise;
-      const blob = await new Promise<Blob>((resolve, reject) => sourceCanvas.toBlob(b => b ? resolve(b) : reject(new Error('Page encoding failed')), 'image/png'));
-      temporaryUrl = URL.createObjectURL(blob); renderUrl = temporaryUrl;
-      sourceCanvas.width = 0; sourceCanvas.height = 0; sourcePage.cleanup();
+      try {
+        await sourcePage.render({ canvas: sourceCanvas, canvasContext: context, viewport }).promise;
+        temporaryUrl = URL.createObjectURL(await encodeCanvas(sourceCanvas, 'image/png'));
+        renderUrl = temporaryUrl;
+      } finally {
+        sourceCanvas.width = 0; sourceCanvas.height = 0; sourcePage.cleanup();
+      }
     }
     let img: HTMLImageElement;
     try { img = await createImage(renderUrl); }
@@ -1221,24 +1277,10 @@ export default function PdfEditor() {
     const rawWidth = isRotated ? img.height : img.width
     const rawHeight = isRotated ? img.width : img.height
 
-    let targetWidth = rawWidth
-    let targetHeight = rawHeight
-
-    let scaleRatio = 1
-    if (forPdf && enableCompression && allowRaster) {
-      const activePPI = ppiMode === 'custom' ? customPPI : Number(ppiMode)
-      if (activePPI > 0) {
-        const maxPixels = Math.max(page.widthPt ?? img.width * 0.75, page.heightPt ?? img.height * 0.75) / 72 * activePPI
-        const longestSide = Math.max(targetWidth, targetHeight)
-        if (longestSide > maxPixels) {
-          scaleRatio = maxPixels / longestSide
-        }
-      }
-    }
-
-    if (targetWidth * targetHeight * scaleRatio * scaleRatio > 32000000) throw new Error('Page exceeds the 32 megapixel canvas limit. Use a lower PPI.');
-    canvas.width = Math.max(1, Math.round(targetWidth * scaleRatio))
-    canvas.height = Math.max(1, Math.round(targetHeight * scaleRatio))
+    const outputScale = preview ? Math.min(1, 1600 / Math.max(rawWidth, rawHeight)) : 1;
+    if (rawWidth * rawHeight * outputScale ** 2 > 32000000) throw new Error('This image exceeds the browser canvas size for pixel edits.');
+    canvas.width = Math.max(1, Math.round(rawWidth * outputScale))
+    canvas.height = Math.max(1, Math.round(rawHeight * outputScale))
 
     if (!overlayOnly) {
     ctx.fillStyle = '#FFFFFF'
@@ -1256,16 +1298,14 @@ export default function PdfEditor() {
     
     ctx.filter = `brightness(${b}%) contrast(${c}%) saturate(${sat}%) hue-rotate(${hue}deg) grayscale(${gray}%) sepia(${sep}%)`;
 
-    const scaleX = scaleRatio * (page.scale || 1)
-    const scaleY = scaleRatio * (page.scale || 1)
-    ctx.scale(scaleX, scaleY)
+    ctx.scale(page.scale * outputScale, page.scale * outputScale)
     
     ctx.drawImage(img, -img.width / 2, -img.height / 2, img.width, img.height)
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.filter = 'none'
 
     // Clean Scan (Thresholding - Global Only)
-    if (cleanWatermarks) {
+    if (applyScanFilter) {
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
       const data = imgData.data
       for (let j = 0; j < data.length; j += 4) {
@@ -1276,17 +1316,6 @@ export default function PdfEditor() {
         else if (r < 100 && g < 100 && b < 100) {
           data[j] = 0; data[j+1] = 0; data[j+2] = 0;
         }
-      }
-      ctx.putImageData(imgData, 0, 0)
-    }
-
-    // Global Grayscale Compression Override
-    if (forPdf && enableCompression && compressionGrayscale) {
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-      const data = imgData.data
-      for (let j = 0; j < data.length; j += 4) {
-        const luma = data[j] * 0.299 + data[j+1] * 0.587 + data[j+2] * 0.114
-        data[j] = luma; data[j+1] = luma; data[j+2] = luma
       }
       ctx.putImageData(imgData, 0, 0)
     }
@@ -1322,7 +1351,7 @@ export default function PdfEditor() {
     } // Base image and filters are excluded from a transparent overlay.
 
     // Signatures Overlay
-    if (!skipSignature && signatures && signatures.length > 0) {
+    if (signatures.length > 0) {
       for (const sig of signatures) {
         if (shouldApplySignature(index, sig.applyMode, sig.customPages)) {
           const placement = getSigPlacement(sig, index)
@@ -1382,119 +1411,205 @@ export default function PdfEditor() {
   }
 
   const settingsKey = JSON.stringify({ pages, signatures, watermarkText, watermarkPlacement, watermarkOpacity,
-    addPageNumbers, cleanWatermarks, enableCompression, compressionQuality, ppiMode, customPPI,
-    compressionGrayscale, allowRaster, encryptPassword });
-  const operationKey = settingsKey + exportFormat + numericCells + includeReferences;
-  const needsPixels = (p: PageItem) => p.url !== p.originalUrl || p.brightness !== 0 || p.contrast !== 0 ||
-    p.saturation !== 0 || p.hue !== 0 || p.grayscale || p.sepia !== 0 || p.sharpen !== 0 || cleanWatermarks;
+    addPageNumbers, cleanWatermarks, encryptPassword });
+  const compressionKey = settingsKey + compressionStrength;
+  const exportKey = (format: ExportFormat, clean = cleanWord, mode = ocrMode) =>
+    settingsKey + format + numericCells + includeReferences + rasterizeEdits + clean + mode + ocrLanguage
+    + (format === 'pdf' ? compressionStrength : '');
+  const operationKey = exportKey(exportFormat);
+  const hasPagePixelEdits = (p: PageItem) => p.url !== p.originalUrl || p.brightness !== 0 || p.contrast !== 0 ||
+    p.saturation !== 0 || p.hue !== 0 || p.grayscale || p.sepia !== 0 || p.sharpen !== 0 ||
+    p.fineRotation !== 0 || p.scale !== 1;
+  const needsPixels = (p: PageItem) => hasPagePixelEdits(p) || cleanWatermarks;
+  const hasPixelEdits = pages.some(needsPixels);
 
-  const generatePdfBlob = async (pagesToExport: PageItem[] = pages, preserveForOffice = false): Promise<Blob | null> => {
-    if (!pagesToExport.length) return null;
-    if (encryptPassword) throw new Error('Password encryption is not supported by the content-preserving engine. Clear the output password; no unencrypted substitute will be exported.');
-    if (!preserveForOffice && pagesToExport === pages && exportCache.current?.key === settingsKey) return exportCache.current.blob;
+  const unchangedSource = (selection: PageItem[], hasPixelChanges = needsPixels) => {
+    const first = selection[0];
+    const source = first && sources.current.get(first.fileId);
+    if (source?.pdf?.numPages === selection.length && !watermarkText && !addPageNumbers && !signatures.length &&
+      selection.every((p, i) => p.fileId === first.fileId && p.sourceIndex === i && p.rotation === 0 && !hasPixelChanges(p))) {
+      return source;
+    }
+  };
+
+  const generatePdfBlob = async (
+    pagesToExport: PageItem[] = pages, applyPixelEdits = false, useScanFilter = true,
+    onProgress: (message: string) => void = setLoadingText, signal?: AbortSignal,
+  ): Promise<Blob> => {
+    signal?.throwIfAborted();
+    if (!pagesToExport.length) throw new Error('Add pages before exporting.');
+    if (encryptPassword) throw new Error('Clear the output password to export a PDF. Output encryption is unavailable.');
+    const hasPixelChanges = useScanFilter ? needsPixels : hasPagePixelEdits;
+    const firstPixelEdit = pagesToExport.findIndex(hasPixelChanges);
+    if (firstPixelEdit !== -1 && !applyPixelEdits) {
+      throw new Error(`Page ${firstPixelEdit + 1} has pixel edits. Reset them to continue with content-preserving export.`);
+    }
+    const key = settingsKey + (firstPixelEdit !== -1) + (cleanWatermarks && useScanFilter);
+    if (pagesToExport === pages && exportCache.current?.key === key) return exportCache.current.blob;
+    const finish = (bytes: Uint8Array) => {
+      const blob = asPdfBlob(bytes);
+      if (pagesToExport === pages) exportCache.current = { key, blob };
+      return blob;
+    };
+    const original = unchangedSource(pagesToExport, hasPixelChanges);
+    if (original) return finish(await compressOriginalPdf(original.bytes));
+
     const pdf = await PDFDocument.create();
-    const raster = allowRaster && !preserveForOffice;
-    const sourceDocs = new Map<string, PDFDocument>();
+    const indicesByFile = new Map<string, number[]>();
     for (const p of pagesToExport) {
       if (p.sourceIndex === undefined) continue;
-      const source = sources.current.get(p.fileId);
-      if (!source) throw new Error('Original source is missing. Reopen the PDF.');
-      if (!sourceDocs.has(p.fileId)) {
-        try { source.native ??= await PDFDocument.load(source.bytes, { updateMetadata: false }); }
-        catch { throw new Error('This PDF cannot be safely rewritten (possibly encrypted). Supply an unencrypted PDF. No screenshot substitute was made.'); }
-        if (source.native.getForm().getFields().length) throw new Error('Interactive/signed form PDFs need a form-aware editor. Export is blocked to avoid losing fields or signatures.');
-        sourceDocs.set(p.fileId, source.native);
-      }
+      let indices = indicesByFile.get(p.fileId);
+      if (!indices) { indices = []; indicesByFile.set(p.fileId, indices); }
+      if (!hasPixelChanges(p)) indices.push(p.sourceIndex);
     }
-    // Copy in one batch per source to share resources between its pages.
     const copied = new Map<string, Awaited<ReturnType<PDFDocument['copyPages']>>>();
-    if (!raster) for (const [id, doc] of sourceDocs) {
-      const group = pagesToExport.filter(p => p.fileId === id && p.sourceIndex !== undefined);
-      copied.set(id, await pdf.copyPages(doc, group.map(p => p.sourceIndex!)));
+    for (const [id, indices] of indicesByFile) {
+      signal?.throwIfAborted();
+      const source = sources.current.get(id);
+      if (!source) throw new Error('Original source is missing. Reopen the PDF.');
+      try { source.native ??= await PDFDocument.load(source.bytes, { updateMetadata: false, throwOnInvalidObject: true }); }
+      catch { throw new Error('Editing this PDF requires an unencrypted source that can be read by the PDF writer.'); }
+      if (source.native.catalog.AcroForm() || hasSignature(source.native)) {
+        throw new Error('Reordering, merging, or editing interactive form and signed PDFs requires a form-aware PDF writer.');
+      }
+      if (indices.length) copied.set(id, await pdf.copyPages(source.native, indices));
     }
     const offsets = new Map<string, number>();
+    const originalIndices = pagesToExport === pages ? null : new Map(pages.map((page, index) => [page.id, index]));
     for (let i = 0; i < pagesToExport.length; i++) {
+      signal?.throwIfAborted();
       const p = pagesToExport[i];
-      const originalIndex = pages.findIndex(item => item.id === p.id);
-      setLoadingText(`Building page ${i + 1}/${pagesToExport.length}…`);
+      const originalIndex = originalIndices?.get(p.id) ?? i;
+      onProgress(`Building page ${i + 1}/${pagesToExport.length}…`);
       await yieldUI();
-      if (p.sourceIndex !== undefined && !raster) {
-        if (needsPixels(p) || p.fineRotation !== 0 || p.scale !== 1) throw new Error(`Page ${originalIndex + 1}: filters, fine rotation and zoom need image mode. Reset them, or choose “Convert to image & compress”.`);
+      const editedPixels = hasPixelChanges(p);
+      let page;
+      if (p.sourceIndex !== undefined && !editedPixels) {
         const offset = offsets.get(p.fileId) ?? 0;
-        const page = copied.get(p.fileId)![offset]; offsets.set(p.fileId, offset + 1);
-        page.setRotation(degrees((page.getRotation().angle + p.rotation + 360) % 360));
+        page = copied.get(p.fileId)![offset];
+        offsets.set(p.fileId, offset + 1);
         pdf.addPage(page);
-        if (watermarkText || addPageNumbers || signatures.some(sig => shouldApplySignature(originalIndex, sig.applyMode, sig.customPages))) {
-          const overlay = await renderPageToCanvas(p, originalIndex, false, false, true);
-          if (!overlay) throw new Error('Overlay rendering failed');
-          const png = await pdf.embedPng(overlay.toDataURL('image/png'));
-          const box = page.getCropBox(), r = page.getRotation().angle;
-          const w = r % 180 === 0 ? box.width : box.height;
-          const h = r % 180 === 0 ? box.height : box.width;
-          const x = box.x + (r === 90 || r === 180 ? box.width : 0);
-          const y = box.y + (r === 180 || r === 270 ? box.height : 0);
-          page.drawImage(png, { x, y, width: w, height: h, rotate: degrees(r) });
+      } else if (p.sourceIndex === undefined && !editedPixels) {
+        const originalBytes = sources.current.get(p.fileId)?.bytes;
+        const jpeg = originalBytes?.[0] === 0xff && originalBytes[1] === 0xd8;
+        const png = originalBytes?.[0] === 0x89 && originalBytes[1] === 0x50;
+        if (originalBytes && (jpeg || png)) {
+          const image = await (jpeg ? pdf.embedJpg(originalBytes) : pdf.embedPng(originalBytes));
+          const width = p.widthPt ?? image.width * 0.75;
+          const height = p.heightPt ?? image.height * 0.75;
+          page = pdf.addPage([width, height]);
+          page.drawImage(image, { x: 0, y: 0, width, height });
+        }
+      }
+      if (!page) {
+        const canvas = await renderPageToCanvas(p, originalIndex, false, cleanWatermarks && useScanFilter);
+        if (!canvas) throw new Error('Page rendering failed');
+        try {
+          const rotated = p.rotation % 180 !== 0;
+          const width = (rotated ? p.heightPt : p.widthPt) ?? canvas.width * 0.75;
+          const height = (rotated ? p.widthPt : p.heightPt) ?? canvas.height * 0.75;
+          const image = await pdf.embedPng(await (await encodeCanvas(canvas, 'image/png')).arrayBuffer());
+          pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
+        } finally {
+          canvas.width = 0; canvas.height = 0;
+        }
+        continue;
+      }
+
+      const rotation = ((page.getRotation().angle + p.rotation) % 360 + 360) % 360;
+      if (p.rotation) page.setRotation(degrees(rotation));
+      if (watermarkText || addPageNumbers || signatures.some(sig => shouldApplySignature(originalIndex, sig.applyMode, sig.customPages))) {
+        const overlay = await renderPageToCanvas(p, originalIndex, true);
+        if (!overlay) throw new Error('Overlay rendering failed');
+        try {
+          const png = await pdf.embedPng(await (await encodeCanvas(overlay, 'image/png')).arrayBuffer());
+          const box = page.getCropBox();
+          const rotated = rotation % 180 !== 0;
+          const x = box.x + (rotation === 90 || rotation === 180 ? box.width : 0);
+          const y = box.y + (rotation === 180 || rotation === 270 ? box.height : 0);
+          page.drawImage(png, { x, y, width: rotated ? box.height : box.width,
+            height: rotated ? box.width : box.height, rotate: degrees(rotation) });
+        } finally {
           overlay.width = 0; overlay.height = 0;
         }
-      } else {
-        const canvas = await renderPageToCanvas(p, originalIndex, true);
-        if (!canvas) throw new Error('Page rendering failed');
-        const rotated = p.rotation % 180 !== 0;
-        const width = p.widthPt ? (rotated ? p.heightPt! : p.widthPt) : canvas.width * 0.75;
-        const height = p.heightPt ? (rotated ? p.widthPt! : p.heightPt) : canvas.height * 0.75;
-        const imageSource = sources.current.get(p.fileId);
-        const canReuse = p.sourceIndex === undefined && !needsPixels(p) && p.rotation === 0 && p.fineRotation === 0 && p.scale === 1
-          && !watermarkText && !addPageNumbers && signatures.length === 0 && !(enableCompression && raster);
-        const originalBytes = imageSource?.bytes;
-        const originalJpeg = originalBytes?.[0] === 0xff && originalBytes?.[1] === 0xd8;
-        const originalPng = originalBytes?.[0] === 0x89 && originalBytes?.[1] === 0x50;
-        const image = canReuse && originalBytes && (originalJpeg || originalPng)
-          ? await (originalJpeg ? pdf.embedJpg(originalBytes) : pdf.embedPng(originalBytes))
-          : enableCompression && raster
-            ? await pdf.embedJpg(canvas.toDataURL('image/jpeg', compressionQuality / 100))
-            : await pdf.embedPng(canvas.toDataURL('image/png'));
-        pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
-        canvas.width = 0; canvas.height = 0;
       }
     }
-    const bytes = await pdf.save({ useObjectStreams: true, objectsPerTick: 25 });
-    let blob = new Blob([Uint8Array.from(bytes).buffer], { type: 'application/pdf' });
-    // An untouched single document may already be smaller. Never discard requested edits.
-    const first = pagesToExport[0]; const source = sources.current.get(first.fileId);
-    const unchanged = source?.pdf && pagesToExport.length === source.pdf.numPages && pagesToExport.every((p, i) =>
-      p.fileId === first.fileId && p.sourceIndex === i && !needsPixels(p) && p.rotation === 0 && p.fineRotation === 0 && p.scale === 1)
-      && !watermarkText && !addPageNumbers && signatures.length === 0 && !raster;
-    if (unchanged && source && source.size <= blob.size) blob = new Blob([Uint8Array.from(source.bytes).buffer], { type: 'application/pdf' });
-    if (!preserveForOffice && pagesToExport === pages) exportCache.current = { key: settingsKey, blob };
-    return blob;
+    signal?.throwIfAborted();
+    return finish(await saveLosslessPdf(pdf));
   };
 
-  const measureOutput = async () => {
-    if (busyRef.current || !pages.length) return;
-    busyRef.current = true; setMeasuring(true); setIsProcessing(true);
-    try {
-      const blob = await generatePdfBlob();
-      if (blob) {
-        setPdfSize({ key: settingsKey, bytes: blob.size });
-        setPdfSize({ key: settingsKey, bytes: blob.size });
-        setOutputInfo({ key: operationKey, bytes: blob.size, name: 'PDF' });
-      }
-    } catch (e) { alert(errorText(e)); }
-    finally { busyRef.current = false; setMeasuring(false); setIsProcessing(false); setLoadingText(''); }
+  const getCompressedPdf = (onProgress: (message: string) => void = setLoadingText) => {
+    const previous = compressionCache.current;
+    if (previous?.key === compressionKey && !previous.controller.signal.aborted) return previous.result;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const result = (async () => {
+      await previous?.result.catch(() => {});
+      signal.throwIfAborted();
+      const original = await generatePdfBlob(pages, false, true, onProgress, signal);
+      signal.throwIfAborted();
+      return compressionStrength > 0
+        ? (await import('./pdfScanCompression')).compressScanImages(original, compressionStrength, onProgress, signal)
+        : { blob: original, scans: 0 };
+    })();
+    const job = { key: compressionKey, controller, result };
+    compressionCache.current = job;
+    void result.catch(() => {
+      if (compressionCache.current === job) compressionCache.current = null;
+    });
+    return result;
   };
+
+  const runCompression = async () => {
+    if (busyRef.current || !pages.length) return;
+    busyRef.current = true; setIsProcessing(true);
+    setLoadingText('Compressing PDF…');
+    try {
+      const { blob, scans } = await getCompressedPdf();
+      setPdfSize({ key: compressionKey, bytes: blob.size, scans });
+      saveBlob(blob, `${originalDocName}_compressed.pdf`);
+      showToast('Compressed PDF downloaded');
+    } catch (e) { alert(errorText(e)); }
+    finally { busyRef.current = false; setIsProcessing(false); setLoadingText(''); }
+  };
+
+  const measureCompressedSize = useEffectEvent(async (isCurrent: () => boolean) => {
+    try {
+      const { blob, scans } = await getCompressedPdf(() => {});
+      if (isCurrent()) setPdfSize({ key: compressionKey, bytes: blob.size, scans });
+    } catch (error) {
+      if (isCurrent()) setCompressionFailure({ key: compressionKey, message: errorText(error) });
+    }
+  });
+
+  useEffect(() => {
+    const job = compressionCache.current;
+    if (job && job.key !== compressionKey) job.controller.abort();
+  }, [compressionKey]);
+
+  useEffect(() => {
+    if (activePanel !== 'compression' || !pages.length || hasPixelEdits || isProcessing || pdfSize?.key === compressionKey) return;
+    let current = true;
+    const timer = setTimeout(() => { void measureCompressedSize(() => current); }, 275);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [activePanel, compressionKey, hasPixelEdits, isProcessing, pages.length, pdfSize?.key]);
 
   const exportAsPdf = async () => {
     setIsProcessing(true)
     setLoadingText('Generating PDF...')
     await new Promise(r => setTimeout(r, 50))
     try {
-      const blob = await generatePdfBlob()
-      if (blob) {
-        setPdfSize({ key: settingsKey, bytes: blob.size });
-        setOutputInfo({ key: operationKey, bytes: blob.size, name: 'PDF' })
-        saveBlob(blob, `${originalDocName}_zs_converter.pdf`)
-        showToast('PDF exported successfully')
-      }
+      const { blob, scans } = hasPixelEdits
+        ? { blob: await generatePdfBlob(pages, rasterizeEdits), scans: 0 }
+        : await getCompressedPdf();
+      if (!hasPixelEdits) setPdfSize({ key: compressionKey, bytes: blob.size, scans });
+      setOutputInfo({ key: operationKey, bytes: blob.size, name: 'PDF' })
+      saveBlob(blob, `${originalDocName}_zs_converter.pdf`)
+      showToast('PDF exported successfully')
     } catch (e) {
       alert(errorText(e))
     } finally {
@@ -1506,60 +1621,158 @@ export default function PdfEditor() {
   const exportAsImages = async () => {
     setIsProcessing(true)
     setLoadingText('Generating Image Archive...')
-    await new Promise(r => setTimeout(r, 50))
     try {
       const zip = new JSZip()
       for (let i = 0; i < pages.length; i++) {
-        const canvas = await renderPageToCanvas(pages[i], i, false)
-        if (!canvas) continue
-
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
-        const base64Data = dataUrl.split(',')[1]
-        zip.file(`${originalDocName}_page_${i + 1}.jpg`, base64Data, { base64: true })
+        setLoadingText(`Rendering image ${i + 1}/${pages.length}…`);
+        await yieldUI();
+        const canvas = await renderPageToCanvas(pages[i], i);
+        if (!canvas) throw new Error(`Could not render page ${i + 1}.`);
+        try {
+          const image = await encodeCanvas(canvas, 'image/jpeg', 0.92);
+          zip.file(`${originalDocName}_page_${i + 1}.jpg`, await image.arrayBuffer());
+        } finally {
+          canvas.width = 0; canvas.height = 0;
+        }
       }
 
+      setLoadingText('Packaging image archive…');
       const zipContent = await zip.generateAsync({ type: 'blob' })
       setOutputInfo({ key: operationKey, bytes: zipContent.size, name: 'ZIP' });
       saveBlob(zipContent, `${originalDocName}_images_zs_converter.zip`);
       showToast('Image archive exported')
     } catch (e) {
-      alert("Image export failed.")
+      alert(errorText(e))
     } finally {
       setIsProcessing(false)
       setLoadingText('')
     }
   }
 
-  const exportAsOffice = async (format: 'docx' | 'xlsx') => {
-    setIsProcessing(true); setConversionReport(null); setLoadingText('Preparing PDF for local conversion…');
-    const controller = new AbortController(); officeAbort.current = controller;
-    let document: PDFDocumentProxy | undefined;
+  const openOfficeSource = async (signal: AbortSignal, useScanFilter: boolean, previewIndex?: number) => {
+    const pixelChanges = useScanFilter ? needsPixels : hasPagePixelEdits;
+    const page = previewIndex === undefined ? undefined : pages[previewIndex];
+    const source = page && sources.current.get(page.fileId)?.pdf;
+    if (page && source && page.sourceIndex !== undefined && !page.rotation && !pixelChanges(page) &&
+      !watermarkText && !addPageNumbers && !signatures.length) {
+      return { pdf: source, pageNumber: page.sourceIndex + 1 };
+    }
+    const original = !page && unchangedSource(pages, pixelChanges)?.pdf;
+    if (original) return { pdf: original, pageNumber: 1 };
+    const [blob, pdfjs] = await Promise.all([generatePdfBlob(page ? [page] : pages, false, useScanFilter), loadPdfJs()]);
+    if (signal.aborted) throw new Error('Conversion cancelled.');
+    const bytes = await blob.arrayBuffer();
+    if (signal.aborted) throw new Error('Conversion cancelled.');
+    const task = pdfjs.getDocument({ ...pdfAssets, data: new Uint8Array(bytes) });
+    const cancel = () => { void task.destroy().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
     try {
-      if (pages.some(p => p.sourceIndex === undefined)) throw new Error('Image uploads need OCR before editable conversion. This converter does not disguise images as editable text.');
-      const blob = await generatePdfBlob(pages, true);
-      if (!blob) return;
-      const [{ convertPdfToOffice }, pdfjs] = await Promise.all([import('./pdfOffice'), loadPdfJs()]);
-      document = await pdfjs.getDocument({ ...pdfAssets, data: new Uint8Array(await blob.arrayBuffer()) }).promise;
-      const result = await convertPdfToOffice(document, {
+      const pdf = await task.promise;
+      return { pdf, pageNumber: 1, temporary: pdf };
+    } catch (error) {
+      await task.destroy().catch(() => {});
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  };
+
+  const handleComparison = async (kind: ComparisonKind, pageIndex = Math.min(previewPageIndex, pages.length - 1)) => {
+    const page = pages[pageIndex];
+    if (!page || busyRef.current) return;
+    busyRef.current = true;
+    const controller = new AbortController();
+    officeAbort.current = controller;
+    setComparison({ kind, pageIndex });
+    setPreviewPageIndex(pageIndex);
+    setIsProcessing(true);
+    setLoadingText('Preparing preview…');
+    let temporaryDocument: PDFDocumentProxy | undefined;
+    try {
+      let result: { before: Blob; after: Blob; warnings: string[] };
+      if (kind === 'watermarks') {
+        const render = async (cleanup: boolean) => {
+          const canvas = await renderPageToCanvas(page, pageIndex, false, cleanup, true);
+          if (!canvas) throw new Error('Page preview could not be rendered.');
+          try { return await encodeCanvas(canvas, 'image/png'); }
+          finally { canvas.width = 0; canvas.height = 0; }
+        };
+        const before = await render(false);
+        if (controller.signal.aborted) return;
+        result = { before, after: await render(true), warnings: [] };
+      } else {
+        const clean = kind === 'clean' || cleanWord;
+        const mode = kind === 'clean' && ocrMode === 'off' ? 'scanned' : ocrMode;
+        const input = await openOfficeSource(controller.signal, !clean, pageIndex);
+        temporaryDocument = input.temporary;
+        const { previewWordPage } = await import('./pdfOffice');
+        result = await previewWordPage(input.pdf, input.pageNumber, {
+          format: 'docx', numericCells, includeReferences,
+          signal: controller.signal, onProgress: setLoadingText,
+          ocr: { clean, mode, language: ocrLanguage },
+        });
+      }
+      if (controller.signal.aborted || !mounted.current) return;
+      const frame = {
+        before: URL.createObjectURL(result.before), after: URL.createObjectURL(result.after), warnings: result.warnings,
+      };
+      setComparison({ kind, pageIndex, frame });
+    } catch (error) {
+      if (!controller.signal.aborted && mounted.current) setComparison({ kind, pageIndex, error: errorText(error) });
+    } finally {
+      await temporaryDocument?.destroy().catch(() => {});
+      officeAbort.current = null;
+      busyRef.current = false;
+      setIsProcessing(false);
+      setLoadingText('');
+    }
+  };
+
+  const closeComparison = () => {
+    if (busyRef.current) {
+      officeAbort.current?.abort();
+      setLoadingText('Cancelling preview…');
+    }
+    setComparison(null);
+  };
+
+  const exportAsOffice = async (format: 'docx' | 'xlsx', clean = cleanWord, mode = ocrMode) => {
+    setIsProcessing(true); setOfficeRunning(true); setConversionReport(null); setLoadingText('Preparing PDF for local conversion…');
+    const controller = new AbortController(); officeAbort.current = controller;
+    const key = exportKey(format === 'docx' ? 'word' : 'excel', clean, mode);
+    let temporaryDocument: PDFDocumentProxy | undefined;
+    try {
+      if (encryptPassword) throw new Error('Clear the output password before converting to Word or Excel.');
+      const input = await openOfficeSource(controller.signal, format !== 'docx' || !clean);
+      temporaryDocument = input.temporary;
+      const { convertPdfToOffice } = await import('./pdfOffice');
+      const result = await convertPdfToOffice(input.pdf, {
         format, numericCells, includeReferences, signal: controller.signal, onProgress: setLoadingText,
+        ocr: format === 'docx' ? { mode, language: ocrLanguage, clean } : undefined,
       });
       if (controller.signal.aborted) throw new Error('Conversion cancelled.');
-      setOutputInfo({ key: operationKey, bytes: result.blob.size, name: format.toUpperCase() });
-      setConversionReport({ key: operationKey, messages: [
+      const fileName = `${originalDocName}_${format === 'docx' && clean ? 'cleaned' : 'editable'}.${format}`;
+      const url = URL.createObjectURL(result.blob);
+      setOutputInfo({ key, bytes: result.blob.size, name: format.toUpperCase(), url, fileName });
+      setConversionReport({ key, messages: [
         `Converted ${result.pages} pages and ${result.textItems} editable text items locally.`, ...result.warnings,
       ] });
-      saveBlob(result.blob, `${originalDocName}_editable.${format}`);
+      downloadFile(url, fileName);
       showToast(`Editable ${format.toUpperCase()} ready — ${formatBytes(result.blob.size)}`);
     } catch (e) {
-      const message = errorText(e); setConversionReport({ key: operationKey, messages: [message] }); alert(message);
+      const message = errorText(e);
+      setConversionReport({ key, messages: [message] });
+      if (!controller.signal.aborted) alert(message);
     } finally {
-      await document?.destroy(); officeAbort.current = null; setIsProcessing(false); setLoadingText('');
+      await temporaryDocument?.destroy().catch(() => {});
+      officeAbort.current = null; setOfficeRunning(false); setIsProcessing(false); setLoadingText('');
     }
   };
 
   const handleSplitPdf = async () => {
+    if (busyRef.current || !pages.length) return;
     if (!splitRanges.trim()) return alert("Please enter valid page ranges (e.g., 1-3, 5).")
-    
+    busyRef.current = true;
     setIsProcessing(true)
     setLoadingText('Splitting PDF...')
     await new Promise(r => setTimeout(r, 50))
@@ -1591,10 +1804,8 @@ export default function PdfEditor() {
         
         const slice = pages.slice(actualStart - 1, actualEnd)
         if (slice.length > 0) {
-          const splitBlob = await generatePdfBlob(slice)
-          if (splitBlob) {
-            zip.file(`${originalDocName}_split_${actualStart}-${actualEnd}.pdf`, splitBlob)
-          }
+          const splitBlob = await generatePdfBlob(slice, rasterizeEdits)
+          zip.file(`${originalDocName}_split_${actualStart}-${actualEnd}.pdf`, await splitBlob.arrayBuffer())
         }
       }
       
@@ -1605,21 +1816,32 @@ export default function PdfEditor() {
     } catch (e) {
       alert(errorText(e))
     } finally {
+      busyRef.current = false;
       setIsProcessing(false)
       setLoadingText('')
     }
   }
 
-  const handleMainExport = async () => {
-    if (busyRef.current) return;
+  const runExport = async (format: ExportFormat, clean = cleanWord, mode = ocrMode) => {
+    if (busyRef.current || !pages.length) return;
     busyRef.current = true;
     try {
-      if (exportFormat === 'pdf') await exportAsPdf();
-      else if (exportFormat === 'images') await exportAsImages();
-      else if (exportFormat === 'word') await exportAsOffice('docx');
-      else if (exportFormat === 'excel') await exportAsOffice('xlsx');
+      if (format === 'pdf') await exportAsPdf();
+      else if (format === 'images') await exportAsImages();
+      else if (format === 'word') await exportAsOffice('docx', clean, mode);
+      else if (format === 'excel') await exportAsOffice('xlsx');
     } finally { busyRef.current = false; }
   }
+  const handleMainExport = () => runExport(exportFormat);
+  const exportWordFromTool = (clean: boolean) => {
+    if (busyRef.current || !pages.length) return;
+    const mode = clean && ocrMode === 'off' ? 'scanned' : ocrMode;
+    setOcrMode(mode);
+    setCleanWord(clean);
+    setExportFormat('word');
+    setActivePanel('export');
+    return runExport('word', clean, mode);
+  };
 
   // 9. Render Helpers
   const renderSignatureOverlay = (ctx: 'right' | 'modal') => {
@@ -1792,7 +2014,7 @@ export default function PdfEditor() {
       >
         <Plus className="w-4 h-4" /> Add Files to Merge
       </button>
-      <input type="file" id="merge-file-upload" multiple accept=".pdf,image/jpeg,image/png,image/webp" className="hidden" 
+      <input type="file" id="merge-file-upload" multiple accept={editorUploadAcceptAttribute} className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             onDrop(Array.from(e.target.files));
@@ -2037,8 +2259,64 @@ export default function PdfEditor() {
     </div>
   )
 
+  const renderOcrLanguage = () => (
+    <label className="block space-y-1 text-sm">
+      <span className="block text-xs font-semibold text-slate-600">OCR language</span>
+      <select value={ocrLanguage} onChange={e => setOcrLanguage(e.target.value as OcrLanguage)} disabled={isProcessing}
+        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
+        <option value="ben+eng">Bengali + English</option>
+        <option value="ben">Bengali</option>
+        <option value="eng">English</option>
+      </select>
+    </label>
+  );
+
+  const renderWordOcrSettings = () => (
+    <>
+      <label className="block space-y-1">
+        <span className="block text-xs font-semibold text-slate-600">Recognize text with OCR</span>
+        <select value={ocrMode} onChange={e => setOcrMode(e.target.value as WordOcr['mode'])} disabled={isProcessing}
+          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
+          <option value="scanned">Scanned pages</option>
+          <option value="every">Every page</option>
+          <option value="off">Off</option>
+        </select>
+      </label>
+      {ocrMode !== 'off' && renderOcrLanguage()}
+      <label className="flex items-start gap-2"><input className="mt-1" type="checkbox" checked={cleanWord}
+        disabled={isProcessing} onChange={e => setCleanWord(e.target.checked)} />Rebuild on white pages</label>
+    </>
+  );
+
+  const renderComparisonButton = (kind: ComparisonKind, label: string) => (
+    <button type="button" disabled={isProcessing || !pages.length} onClick={() => handleComparison(kind)}
+      className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+      <Eye className="h-4 w-4" /> {label}
+    </button>
+  );
+
+  const renderOcrControls = () => (
+    <div className="space-y-3 text-sm text-slate-700">
+      {!pages.length && <p className="text-xs text-slate-600">Add a scanned PDF or image to preview the Word result.</p>}
+      {renderWordOcrSettings()}
+      {renderComparisonButton('ocr', 'Preview OCR')}
+      <button type="button" disabled={isProcessing || !pages.length} onClick={() => exportWordFromTool(cleanWord)}
+        className="w-full rounded-lg bg-[#6384A3] px-3 py-2 text-sm font-semibold text-white hover:bg-[#4f6a83] disabled:opacity-50">
+        Download Word
+      </button>
+      <p className="text-xs text-slate-600">OCR runs in your browser. First use downloads the language models.</p>
+    </div>
+  );
+
   const renderEnhanceControls = () => (
     <div className="space-y-4">
+      <p className="text-xs text-slate-600">Rebuild dark or colored scans as white Word pages with editable text and detected table lines.</p>
+      {renderOcrLanguage()}
+      {renderComparisonButton('clean', 'Preview cleaned Word')}
+      <button type="button" disabled={isProcessing || !pages.length} onClick={() => exportWordFromTool(true)}
+        className="w-full rounded-lg bg-[#6384A3] px-3 py-2 text-sm font-semibold text-white hover:bg-[#4f6a83] disabled:opacity-50">
+        Download cleaned Word
+      </button>
       <label className="flex items-start gap-2 text-xs font-bold text-slate-700 cursor-pointer">
         <input type="checkbox" checked={cleanWatermarks} onChange={(e) => { setCleanWatermarks(e.target.checked); showToast(e.target.checked ? 'Global scan cleaner enabled' : 'Global scan cleaner disabled'); }} className="w-4 h-4 mt-0.5 accent-[#6384A3] rounded" />
         <div>
@@ -2046,6 +2324,7 @@ export default function PdfEditor() {
           <p className="text-[9px] text-slate-400 font-normal mt-1 leading-tight">Destructive pixel cleanup: can erase faint text, decimals and graphics. Inspect every result. Requires image mode for PDF output.</p>
         </div>
       </label>
+      {renderComparisonButton('watermarks', 'Preview watermark cleanup')}
       <p className="text-[10px] text-[#6384A3] font-bold mt-2 pt-2 border-t border-slate-100">Pro Tip: Use 'Page Settings' for local AI background removal.</p>
     </div>
   )
@@ -2103,82 +2382,85 @@ export default function PdfEditor() {
   )
 
   const renderCompressionControls = () => {
-    const originalBytes = [...new Set(pages.map(p => p.fileId))].reduce((sum, id) => sum + (sources.current.get(id)?.size ?? 0), 0);
-    const actualBytes = pdfSize?.key === settingsKey ? pdfSize.bytes : null;
+    const files = new Map<string, { count: number; total: number; bytes: number }>();
+    for (const page of pages) {
+      const file = files.get(page.fileId);
+      if (file) file.count++;
+      else files.set(page.fileId, { count: 1, total: page.filePageCount, bytes: page.fileSize });
+    }
+    const originalBytes = [...files.values()].reduce((sum, file) => sum + file.bytes, 0);
+    const measured = pdfSize?.key === compressionKey ? pdfSize : null;
+    const failure = !measured && compressionFailure?.key === compressionKey ? compressionFailure.message : null;
+    const actualBytes = measured?.bytes ?? null;
     const change = actualBytes !== null && originalBytes > 0 ? (originalBytes - actualBytes) / originalBytes * 100 : null;
     const compactSize = (bytes: number) => bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(2)} MB`;
-    const sourcesHaveAllPages = [...new Set(pages.map(p => p.fileId))].every(id => {
-      const source = sources.current.get(id);
-      return !source?.pdf || pages.filter(p => p.fileId === id).length === source.pdf.numPages;
-    });
+    const sourcesHaveAllPages = [...files.values()].every(file => file.count === file.total);
     return (
       <div className="space-y-4" data-testid="compression-panel">
-        <fieldset className="space-y-2" disabled={isProcessing}>
-          <legend className="mb-2 text-xs font-semibold text-slate-600">Compression method</legend>
-          {([
-            { value: 'image', label: 'Convert to image & compress', help: 'Text will no longer be selectable.' },
-            { value: 'preserve', label: 'Only compress', help: 'Keep text and quality. Savings vary.' },
-          ] as const).map(option => (
-            <label key={option.value} className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition-colors ${compressionMode === option.value ? 'border-[#6384A3] bg-[#6384A3]/10' : 'border-slate-200 bg-white hover:border-slate-300'}`}>
-              <input type="radio" name="pdf-compression-method" value={option.value} checked={compressionMode === option.value} onChange={() => setCompressionMode(option.value)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#6384A3]" />
-              <span><span className="block text-sm font-semibold leading-snug text-slate-800">{option.label}</span><span className="mt-1 block text-xs leading-snug text-slate-500">{option.help}</span></span>
-            </label>
-          ))}
-        </fieldset>
-        {allowRaster && <fieldset disabled={isProcessing}>
-          <legend className="mb-2 text-xs font-semibold text-slate-600">Compression level</legend>
-          <div className="grid grid-cols-3 gap-2">
-            {(['low', 'medium', 'high'] as const).map(level => (
-              <label key={level} className={`cursor-pointer rounded-md border px-2 py-2 text-center text-sm ${compressionLevel === level ? 'border-[#6384A3] bg-[#6384A3] font-semibold text-white' : 'border-slate-200 bg-white text-slate-600'}`}>
-                <input className="sr-only" type="radio" name="pdf-compression-level" value={level} checked={compressionLevel === level} onChange={() => setCompressionLevel(level)} />
-                {level[0].toUpperCase() + level.slice(1)}
-              </label>
-            ))}
-          </div>
-          <p className="mt-2 text-xs text-slate-500">{compressionPresets[compressionLevel].hint}</p>
-        </fieldset>}
+        <label className="block space-y-2">
+          <span className="flex justify-between gap-2 text-sm font-semibold text-slate-700">
+            <span>Scan compression</span><span>{compressionStrength === 0 ? 'Lossless' : `${compressionStrength}% strength`}</span>
+          </span>
+          <input type="range" min={0} max={100} step={5} value={compressionStrength} disabled={isProcessing}
+            onChange={event => setCompressionStrength(Number(event.target.value))}
+            aria-valuetext={compressionStrength === 0 ? 'Lossless' : `${compressionStrength}% strength`}
+            className="w-full accent-[#6384A3]" />
+          <span className="flex justify-between text-xs text-slate-500"><span>Original quality</span><span>Smaller scans</span></span>
+        </label>
+        <p className="text-sm text-slate-700">Text, tables, and vector graphics stay in PDF format. Higher settings reduce eligible scan image quality.</p>
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3" aria-live="polite">
           <dl className="grid grid-cols-2 gap-3 text-sm">
             <div><dt className="text-xs text-slate-500">Original files</dt><dd data-testid="compression-original" className="mt-1 font-semibold text-slate-800" title={`${originalBytes.toLocaleString()} bytes`}>{compactSize(originalBytes)}</dd></div>
-            <div><dt className="text-xs text-slate-500">Output PDF</dt><dd data-testid="compression-output" className="mt-1 font-semibold text-slate-800" title={actualBytes !== null ? `${actualBytes.toLocaleString()} bytes` : undefined}>{actualBytes !== null ? compactSize(actualBytes) : 'Not calculated'}</dd></div>
+            <div><dt className="text-xs text-slate-500">Output PDF</dt><dd data-testid="compression-output" className="mt-1 font-semibold text-slate-800" title={actualBytes !== null ? `${actualBytes.toLocaleString()} bytes` : undefined}>{actualBytes !== null ? compactSize(actualBytes) : !pages.length || hasPixelEdits || failure ? '—' : 'Calculating…'}</dd></div>
           </dl>
           {change !== null && <p data-testid="compression-change" className={`mt-2 text-xs font-semibold ${change < 0 ? 'text-amber-700' : 'text-emerald-700'}`}>{change < 0 ? `${Math.abs(change) < 0.1 ? '<0.1' : Math.abs(change).toFixed(1)}% larger` : change === 0 ? 'Same size' : `${change < 0.1 ? '<0.1' : change.toFixed(1)}% smaller`}</p>}
+          {measured && compressionStrength > 0 && <p className="mt-2 text-xs text-slate-500">{measured.scans
+            ? `${measured.scans} scan ${measured.scans === 1 ? 'image' : 'images'} reduced.`
+            : 'This setting found no scan images that could be made smaller.'}</p>}
+          {failure && <p className="mt-2 text-xs text-red-700">{failure}</p>}
           {!sourcesHaveAllPages && <p className="mt-2 text-xs text-slate-500">Compared with full original files, including removed pages.</p>}
         </div>
-        <button type="button" disabled={isProcessing || !pages.length} onClick={measureOutput} className="w-full rounded-lg bg-[#6384A3] px-3 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#4f6a83] disabled:opacity-50">{measuring ? 'Calculating…' : 'Calculate size'}</button>
+        {hasPixelEdits && <p className="text-xs text-amber-800">Reset pixel edits before compressing.</p>}
+        <button type="button" disabled={isProcessing || !pages.length || hasPixelEdits} onClick={runCompression}
+          className="w-full rounded-lg bg-[#6384A3] px-3 py-2.5 text-sm font-semibold text-white hover:bg-[#4f6a83] disabled:opacity-50">
+          Compress &amp; download PDF
+        </button>
       </div>
     );
   };
 
   const renderExportControls = () => (
-    <div className="space-y-4">
-      <div className="space-y-2">
-        <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest block">Main Export Format</label>
-        {(exportFormat === 'word' || exportFormat === 'excel') && <div className="space-y-3 text-sm text-slate-700">
-          <p className="font-semibold">Local conversion · No account or API key · No document upload</p>
-          <p>{exportFormat === 'word'
-            ? 'Rebuilds editable text at its page positions and retains graphics separately. Fonts and spacing can differ; check the result. Scanned, rotated or unsupported text is reported.'
-            : 'Rebuilds editable rows and columns from PDF text positions. Table borders, formulas and complex designs cannot be reproduced exactly.'}</p>
-          {exportFormat === 'excel' && <>
-            <label className="flex gap-2"><input type="checkbox" checked={numericCells} onChange={e => setNumericCells(e.target.checked)} />Convert simple numbers to numeric cells. Keep IDs and ambiguous values as text.</label>
-            <label className="flex gap-2"><input type="checkbox" checked={includeReferences} onChange={e => setIncludeReferences(e.target.checked)} />Include separate original-page reference sheets for comparison.</label>
-          </>}
-          {conversionReport?.key === operationKey && <div role="status" className="rounded border bg-slate-50 p-2 text-xs space-y-2">{conversionReport.messages.map((message, i) => <p key={i}>{message}</p>)}</div>}
-          {outputInfo?.key === operationKey && <p className="font-semibold">Actual output: {formatBytes(outputInfo.bytes)}</p>}
-        </div>}
-        <CustomDropdown 
-          value={exportFormat} 
-          onChange={setExportFormat} 
-          direction="up"
-          options={[
-            { value: 'pdf', label: 'PDF Document (.pdf)' },
-            { value: 'word', label: 'Editable Word (.docx)' },
-            { value: 'excel', label: 'Editable Excel (.xlsx)' },
-            { value: 'images', label: 'Image Archive (.zip)' },
-          ]} 
-        />
-      </div>
-    </div>
+    <fieldset disabled={isProcessing} className="space-y-3 text-sm text-slate-700">
+      <label className="block space-y-2">
+        <span className="block text-xs font-semibold text-slate-600">Export format</span>
+        <select value={exportFormat} onChange={e => setExportFormat(e.target.value as ExportFormat)} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-semibold">
+          <option value="pdf">PDF document (.pdf)</option>
+          <option value="word">Word document (.docx)</option>
+          <option value="excel">Excel workbook (.xlsx)</option>
+          <option value="images">JPEG image archive (.zip)</option>
+        </select>
+      </label>
+      {exportFormat === 'pdf' && hasPixelEdits && <label className="flex items-start gap-2">
+        <input className="mt-1" type="checkbox" checked={rasterizeEdits} onChange={e => setRasterizeEdits(e.target.checked)} />
+        Apply pixel edits by exporting edited pages as images.
+      </label>}
+      {exportFormat === 'word' && <>
+        {renderWordOcrSettings()}
+        {renderComparisonButton('ocr', 'Preview Word page')}
+        <p className="text-xs text-slate-600">OCR runs in your browser. First use downloads the language models.</p>
+      </>}
+      {exportFormat === 'excel' && <>
+        <p>Places editable text in cells using the source layout.</p>
+        <label className="flex items-start gap-2"><input className="mt-1" type="checkbox" checked={numericCells} onChange={e => setNumericCells(e.target.checked)} />Convert simple numbers to numeric cells and keep IDs as text.</label>
+        <label className="flex items-start gap-2"><input className="mt-1" type="checkbox" checked={includeReferences} onChange={e => setIncludeReferences(e.target.checked)} />Include original-page reference sheets.</label>
+      </>}
+      {conversionReport?.key === operationKey && <div role="status" className="max-h-48 space-y-2 overflow-y-auto rounded border bg-slate-50 p-2 text-xs">{conversionReport.messages.map((message, i) => <p key={i}>{message}</p>)}</div>}
+      {outputInfo?.key === operationKey && <p role="status" className="text-xs font-semibold">{outputInfo.name} · {formatBytes(outputInfo.bytes)}</p>}
+      {outputInfo?.key === operationKey && outputInfo.url && <a href={outputInfo.url} download={outputInfo.fileName}
+        className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold hover:border-[#6384A3]">
+        <Download className="h-4 w-4" /> Download {outputInfo.name}
+      </a>}
+    </fieldset>
   )
 
   const renderSidebarAccordions = (isForFullscreen: boolean) => {
@@ -2189,6 +2471,7 @@ export default function PdfEditor() {
         
         {pages.length > 0 && renderAccordion('page-edit', 'Page Settings', <Edit3 className="w-4 h-4 text-[#6384A3]"/>, renderPageEditControls())}
         {renderAccordion('signature', 'Signature Studio', <PenTool className="w-4 h-4 text-[#6384A3]"/>, renderSignatureControls(isForFullscreen ? 'modal' : 'sidebar'))}
+        {renderAccordion('ocr', 'OCR to Word', <FileText className="w-4 h-4 text-[#6384A3]"/>, renderOcrControls())}
         {renderAccordion('enhance', 'Scan Cleaner (Global)', <Wand2 className="w-4 h-4 text-[#6384A3]"/>, renderEnhanceControls())}
         
         {!isForFullscreen && renderAccordion('security', 'Security & Passwords', <ShieldCheck className="w-4 h-4 text-[#6384A3]"/>, renderSecurityControls())}
@@ -2716,8 +2999,11 @@ export default function PdfEditor() {
         </div>
       )}
 
+      {comparison && <PdfComparisonDialog comparison={comparison} pageCount={pages.length} busy={isProcessing}
+        progress={loadingText} onNavigate={index => handleComparison(comparison.kind, index)} onClose={closeComparison} />}
+
       {/* Global Application Loading Overlay */}
-      {isProcessing && (
+      {isProcessing && !comparison && (
         <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex flex-col items-center justify-center z-[200]">
           <div className="bg-white px-6 py-4 rounded-xl shadow-2xl flex flex-col items-center">
             <svg className="animate-spin w-8 h-8 text-[#6384A3] mb-3" fill="none" viewBox="0 0 24 24">
@@ -2725,7 +3011,7 @@ export default function PdfEditor() {
               <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
             </svg>
             <p className="text-xs font-bold text-slate-800 uppercase tracking-widest">{loadingText}</p>
-            {officeAbort.current && <button type="button" className="mt-3 rounded border px-3 py-1 text-sm" onClick={() => { officeAbort.current?.abort(); setLoadingText('Cancelling after the current page…'); }}>Cancel conversion</button>}
+            {officeRunning && <button type="button" className="mt-3 rounded border px-3 py-1 text-sm" onClick={() => { officeAbort.current?.abort(); setLoadingText('Cancelling after the current page…'); }}>Cancel conversion</button>}
           </div>
         </div>
       )}
