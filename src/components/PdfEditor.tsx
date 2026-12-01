@@ -2416,7 +2416,7 @@ export default function PdfEditor({ initialFiles }: { initialFiles?: File[] }) {
           {change !== null && <p data-testid="compression-change" className={`mt-2 text-xs font-semibold ${change < 0 ? 'text-amber-700' : 'text-emerald-700'}`}>{change < 0 ? `${Math.abs(change) < 0.1 ? '<0.1' : Math.abs(change).toFixed(1)}% larger` : change === 0 ? 'Same size' : `${change < 0.1 ? '<0.1' : change.toFixed(1)}% smaller`}</p>}
           {measured && compressionStrength > 0 && <p className="mt-2 text-xs text-slate-500">{measured.scans
             ? `${measured.scans} scan ${measured.scans === 1 ? 'image' : 'images'} reduced.`
-            : 'This setting found no scan images that could be made smaller.'}</p>}
+            : 'Output uses the lossless PDF size at this setting.'}</p>}
           {failure && <p className="mt-2 text-xs text-red-700">{failure}</p>}
           {!sourcesHaveAllPages && <p className="mt-2 text-xs text-slate-500">Compared with full original files, including removed pages.</p>}
         </div>

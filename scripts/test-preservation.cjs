@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
-const { PDFDocument, PDFName, PDFRawStream, StandardFonts, TextRenderingMode, degrees, setTextRenderingMode } = require('pdf-lib');
+const { PDFDocument, PDFName, PDFRawStream, StandardFonts, TextRenderingMode, degrees, drawObject, setTextRenderingMode } = require('pdf-lib');
 const { createCanvas } = require('@napi-rs/canvas');
 
 const readComponent = name => fs.readFileSync(path.join(__dirname, '../src/components', name), 'utf8');
@@ -95,6 +95,65 @@ async function checkSmartCompression() {
     document.setCreator('Microsoft Excel');
     const fromOffice = asPdfBlob(await document.save());
     assert.equal((await scanCompression.compressScanImages(fromOffice, 100, () => {})).blob, fromOffice);
+
+    const scanner = await PDFDocument.create();
+    const nestedImage = await scanner.embedJpg(originalPhoto);
+    const protectedImage = await scanner.embedJpg(originalPhoto);
+    const addForm = image => scanner.context.register(scanner.context.flateStream(
+      'q\n500 0 0 370 0 0 cm\n/Scan Do\nQ\n',
+      { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 500, 370], Resources: { XObject: { Scan: image.ref } } },
+    ));
+    const scanForm = addForm(nestedImage);
+    const appearanceForm = addForm(protectedImage);
+    const first = scanner.addPage([500, 370]);
+    const second = scanner.addPage([500, 370]);
+    for (const page of [first, second]) page.pushOperators(drawObject(PDFName.of('ScanForm')));
+    first.pushOperators(drawObject(PDFName.of('AppearanceForm')));
+    first.node.addAnnot(scanner.context.register(scanner.context.obj({
+      Type: 'Annot', Subtype: 'Stamp', Rect: [0, 0, 500, 370], AP: { N: appearanceForm },
+    })));
+    const resources = scanner.context.register(scanner.context.obj({
+      XObject: { ScanForm: scanForm, AppearanceForm: appearanceForm },
+    }));
+    first.node.Parent().set(PDFName.of('Resources'), resources);
+    first.node.delete(PDFName.of('Resources'));
+    second.node.delete(PDFName.of('Resources'));
+
+    const repeated = scanner.addPage([600, 370]);
+    repeated.node.set(PDFName.of('Resources'), scanner.context.obj({}));
+    const repeatedImage = await scanner.embedJpg(originalPhoto);
+    const repeatName = repeated.node.newXObject('Tile', repeatedImage.ref);
+    const placement = [0, 200, 400].map(x => `q\n200 0 0 370 ${x} 0 cm\n${repeatName} Do\nQ\n`).join('');
+    repeated.node.set(PDFName.of('Contents'), scanner.context.register(scanner.context.flateStream(placement)));
+
+    const packed = scanner.addPage([500, 370]);
+    packed.node.set(PDFName.of('Resources'), scanner.context.obj({}));
+    const width = 3501;
+    const height = 1501;
+    const bits = Uint8Array.from({ length: Math.ceil(width / 8) * height }, () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state >>> 24;
+    });
+    const packedImage = scanner.context.register(scanner.context.flateStream(bits, {
+      Type: 'XObject', Subtype: 'Image', Width: width, Height: height,
+      ColorSpace: 'DeviceGray', BitsPerComponent: 1, Decode: [1, 0],
+    }));
+    const packedName = packed.node.newXObject('Packed', packedImage);
+    packed.node.set(PDFName.of('Contents'), scanner.context.register(scanner.context.flateStream(
+      `q\n500 0 0 370 0 0 cm\n${packedName} Do\nQ\n`,
+    )));
+    const scannerOriginal = asPdfBlob(await scanner.save());
+    const scannerCompressed = await scanCompression.compressScanImages(scannerOriginal, 100, () => {});
+    assert.equal(scannerCompressed.scans, 3);
+    assert(scannerCompressed.blob.size < scannerOriginal.size);
+    const compressedScanner = await PDFDocument.load(await scannerCompressed.blob.arrayBuffer());
+    for (const image of [nestedImage, repeatedImage]) {
+      assert(compressedScanner.context.lookup(image.ref).getContentsSize() < originalPhoto.length);
+    }
+    assert.deepEqual(Buffer.from(compressedScanner.context.lookup(protectedImage.ref).getContents()), originalPhoto);
+    const packedStream = compressedScanner.context.lookup(packedImage);
+    assert.equal(packedStream.dict.get(PDFName.of('BitsPerComponent')).asNumber(), 8);
+    assert.equal(packedStream.dict.has(PDFName.of('Decode')), false);
   } finally {
     delete global.document;
   }
@@ -175,7 +234,7 @@ async function main() {
   assert.deepEqual(new Uint8Array(await (await generateForm()).arrayBuffer()), formBytes);
   await assert.rejects(generateForm([pages[0]]), /interactive form/);
   await checkSmartCompression();
-  console.log('PASS: lossless and scan compression, selectable text, protected document/shared images, page rotation, split, and forms.');
+  console.log('PASS: lossless and scan compression, nested and repeated scan images, selectable text, protected artwork, page rotation, split, and forms.');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
