@@ -14,10 +14,11 @@ const BatchProcessor = dynamic(() => import('@/components/BatchProcessor'), { ss
 const AiConverter = dynamic(() => import('@/components/AiConverter'), { ssr: false })
 const QrGenerator = dynamic(() => import('@/components/QrGenerator'), { ssr: false })
 const PaletteExtractor = dynamic(() => import('@/components/PaletteExtractor'), { ssr: false })
+const FontFinder = dynamic(() => import('@/components/FontFinder'), { ssr: false })
 const BijoyConverter = dynamic(() => import('@/components/bijoy'), { ssr: false })
 const UniversalConverter = dynamic(() => import('@/components/converter'), { ssr: false })
 
-type AppMode = 'image' | 'pdf' | 'ai' | 'qr' | 'palette' | 'pdfToExcel' | 'bijoy' | 'converter'
+type AppMode = 'image' | 'pdf' | 'ai' | 'qr' | 'palette' | 'font' | 'pdfToExcel' | 'bijoy' | 'converter'
 type ImageWorkspace = { kind: 'single'; file: File } | { kind: 'batch'; files: File[] }
 
 export default function Home() {
@@ -55,6 +56,7 @@ export default function Home() {
     { value: 'converter', label: 'Converter' },
     { value: 'ai', label: 'AI Converter' },
     { value: 'palette', label: 'Color Palette' },
+    { value: 'font', label: 'Font Finder' },
     { value: 'qr', label: 'QR Code' }
   ]
 
@@ -133,6 +135,12 @@ export default function Home() {
               >
                 Color Palette
               </button>
+              <button
+                onClick={() => setAppMode('font')}
+                className={`flex-shrink-0 px-4 py-2 text-xs font-bold uppercase tracking-widest rounded transition-all whitespace-nowrap ${appMode === 'font' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+              >
+                Font Finder
+              </button>
               <button 
                 onClick={() => setAppMode('qr')} 
                 className={`flex-shrink-0 px-4 py-2 text-xs font-bold uppercase tracking-widest rounded transition-all whitespace-nowrap ${appMode === 'qr' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
@@ -209,6 +217,12 @@ export default function Home() {
         {appMode === 'qr' && (
           <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
             <QrGenerator />
+          </div>
+        )}
+
+        {appMode === 'font' && (
+          <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
+            <FontFinder />
           </div>
         )}
       </div>
