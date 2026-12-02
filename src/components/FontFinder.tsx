@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ExternalLink, Link2, LoaderCircle, ScanText, Scissors, Search, Upload, X } from 'lucide-react'
+import NextImage from 'next/image'
 import { useDropzone } from 'react-dropzone'
 import ReactCrop, { type PercentCrop } from 'react-image-crop'
+import { canSearchInstalledFonts, getInstalledFonts, loadFontFile, type FontCandidate, type FontSource } from './fontFinderSources'
 import { detectFontGlyphs, drawFontImage, findFontMatches, fontCrop, loadFontMatchPreview, readFontText, type FontGlyph, type FontLanguage, type FontMatch } from './fontMatching'
 import 'react-image-crop/dist/ReactCrop.css'
 
@@ -19,11 +21,14 @@ const button = 'inline-flex min-h-10 items-center justify-center gap-2 rounded-l
 const secondary = `${button} border border-slate-300 bg-white text-slate-700 hover:border-slate-400`
 const primary = `${button} bg-[#365b75] text-white hover:bg-[#284960]`
 const input = 'w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-base text-slate-900 focus:border-[#44667e] focus:outline-2 focus:outline-offset-1 focus:outline-[#44667e]'
-const weights: Record<number, string> = { 400: 'Regular', 500: 'Medium', 600: 'Semibold', 700: 'Bold', 800: 'Extra bold' }
+const weights: Record<number, string> = { 100: 'Thin', 200: 'Extra light', 300: 'Light', 400: 'Regular', 500: 'Medium', 600: 'Semibold', 700: 'Bold', 800: 'Extra bold', 900: 'Black' }
+const sourceLabels: Record<FontSource, string> = { google: 'Google Fonts', independent: 'Independent fonts', installed: 'Installed fonts', file: 'Added font files' }
 const initialAdjustments = { rotation: 0, brightness: 100, contrast: 100 }
+const emptyReference = { text: '', fromOcr: false }
 type ImageSource = { image: HTMLImageElement; name: string }
 type Task = (signal: AbortSignal, update: (message: string) => void) => Promise<void>
-type MatchFilter = 'all' | 'catalog' | 'installed'
+type MatchFilter = 'all' | FontSource
+type SearchResults = Awaited<ReturnType<typeof findFontMatches>> & { reference: { url: string; width: number; height: number } }
 
 function joinedText(glyphs: FontGlyph[]) {
   return glyphs.map(({ text, spaceAfter }) => text + (spaceAfter ? ' ' : '')).join('').trim()
@@ -108,20 +113,18 @@ function GlyphPreview({ canvas, glyph, marker }: { canvas: HTMLCanvasElement; gl
 }
 
 function MatchPreview({ match, text }: { match: FontMatch; text: string }) {
-  const [status, setStatus] = useState(match.ready ? 'ready' : 'loading')
+  const [available, setAvailable] = useState(true)
   useEffect(() => {
     let current = true
     void loadFontMatchPreview(match, text).then(
-      loaded => { if (current) setStatus(loaded ? 'ready' : 'unavailable') },
-      () => { if (current) setStatus('unavailable') },
+      loaded => { if (current) setAvailable(loaded) },
+      () => { if (current) setAvailable(false) },
     )
     return () => { current = false }
   }, [match, text])
-  if (status !== 'ready') {
-    return <p className="text-sm text-slate-600">{status === 'loading' ? 'Loading font preview…' : 'Preview unavailable'}</p>
-  }
+  if (!available) return <p className="text-sm text-slate-600">Preview unavailable</p>
   return <p className="min-w-0 break-words text-2xl leading-normal text-slate-900 sm:text-3xl"
-    style={{ fontFamily: `"${match.family}"`, fontWeight: match.weight, fontStyle: match.style, fontSynthesis: 'none' }}>{text}</p>
+    style={{ fontFamily: `"${match.family}"`, fontWeight: match.variant.weight, fontStyle: match.variant.style, fontSynthesis: 'none' }}>{text}</p>
 }
 
 export default function FontFinder() {
@@ -129,14 +132,18 @@ export default function FontFinder() {
   const [url, setUrl] = useState('')
   const [crop, setCrop] = useState<PercentCrop>()
   const [adjustments, setAdjustments] = useState(initialAdjustments)
-  const [language, setLanguage] = useState<FontLanguage>('eng')
+  const [language, setLanguage] = useState<FontLanguage>('auto')
   const [sample, setSample] = useState<CanvasRenderingContext2D>()
-  const [text, setText] = useState('')
+  const [reference, setReference] = useState(emptyReference)
+  const { text } = reference
   const [glyphs, setGlyphs] = useState<FontGlyph[]>([])
   const [split, setSplit] = useState<{ index: number; x: number }>()
   const [review, setReview] = useState(false)
-  const [matches, setMatches] = useState<FontMatch[]>([])
+  const [results, setResults] = useState<SearchResults>()
   const [previewText, setPreviewText] = useState('')
+  const [installedFonts, setInstalledFonts] = useState<FontCandidate[]>()
+  const [fontFiles, setFontFiles] = useState<FontCandidate[]>([])
+  const [installedAccess] = useState(canSearchInstalledFonts)
   const [filter, setFilter] = useState<MatchFilter>('all')
   const [limit, setLimit] = useState(12)
   const [progress, setProgress] = useState('')
@@ -144,9 +151,17 @@ export default function FontFinder() {
   const editor = useRef<HTMLCanvasElement>(null)
   const urlField = useRef<HTMLInputElement>(null)
   const active = useRef<AbortController | null>(null)
+  const addedFaces = useRef(new Set<FontFace>())
   const busy = !!progress
 
-  useEffect(() => () => active.current?.abort(), [])
+  useEffect(() => {
+    const faces = addedFaces.current
+    return () => {
+      active.current?.abort()
+      for (const face of faces) document.fonts.delete(face)
+      faces.clear()
+    }
+  }, [])
   useEffect(() => {
     if (source && editor.current) drawFontImage(source.image, editor.current, adjustments.rotation)
   }, [source, adjustments.rotation])
@@ -172,9 +187,10 @@ export default function FontFinder() {
 
   const invalidateSample = useCallback(() => {
     setSample(undefined)
+    setReference(current => current.fromOcr ? emptyReference : current)
     setGlyphs([])
     setSplit(undefined)
-    setMatches([])
+    setResults(undefined)
     setReview(false)
   }, [])
 
@@ -182,7 +198,7 @@ export default function FontFinder() {
     setSource(next)
     setCrop(undefined)
     setAdjustments(initialAdjustments)
-    setText('')
+    setReference(emptyReference)
     setUrl('')
     invalidateSample()
   }, [invalidateSample])
@@ -243,7 +259,12 @@ export default function FontFinder() {
     const regions = /\p{Script=Bengali}/u.test(reference) ? [] : recognized?.glyphs.length
       ? recognized.glyphs : labelGlyphs(detectFontGlyphs(current), reference)
     setGlyphs(regions)
-    if (recognized) setText(reference)
+    if (recognized) {
+      setReference({ text: reference, fromOcr: true })
+      setResults(undefined)
+      setSplit(undefined)
+      setReview(false)
+    }
     setSample(current)
     return { sample: current, glyphs: regions, text: reference }
   }
@@ -252,15 +273,15 @@ export default function FontFinder() {
     if (review) { setReview(false); return }
     if (sample) { setReview(true); return }
     void run('Preparing the crop…', async (signal, update) => {
-      await prepare(text.trim().replace(/\s+/g, ' '), signal, update)
-      setReview(true)
+      const prepared = await prepare(text.trim().replace(/\s+/g, ' '), signal, update)
+      setReview(!/\p{Script=Bengali}/u.test(prepared.text))
     })
   }
 
   const editGlyphs = (updated: FontGlyph[]) => {
     setGlyphs(updated)
-    setText(joinedText(updated))
-    setMatches([])
+    setReference({ text: joinedText(updated), fromOcr: false })
+    setResults(undefined)
   }
 
   const replaceGlyphs = (index: number, remove: number, ...replacement: FontGlyph[]) => {
@@ -269,11 +290,39 @@ export default function FontFinder() {
   }
 
   const editText = (nextText: string) => {
-    setText(nextText)
-    setMatches([])
+    setReference({ text: nextText, fromOcr: false })
+    setResults(undefined)
     setError('')
     setGlyphs(current => labelGlyphs(current, nextText))
     if (/\p{Script=Bengali}/u.test(nextText)) setReview(false)
+  }
+
+  const enableInstalledFonts = () => {
+    void run('Opening installed fonts…', async signal => {
+      const fonts = await getInstalledFonts().catch(() => { throw Error('Installed font access is unavailable. You can still add font files.') })
+      signal.throwIfAborted()
+      setInstalledFonts(fonts)
+      setResults(undefined)
+    })
+  }
+
+  const addFontFiles = (files: File[]) => {
+    if (!files.length) return
+    void run('Opening font files…', async signal => {
+      const imports = await Promise.allSettled(files.map(loadFontFile))
+      signal.throwIfAborted()
+      const candidates = imports.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      for (const { variant: { fileFace } } of candidates) {
+        if (!fileFace) continue
+        document.fonts.add(fileFace)
+        addedFaces.current.add(fileFace)
+      }
+      if (candidates.length) {
+        setFontFiles(current => [...current, ...candidates])
+        setResults(undefined)
+      }
+      if (candidates.length < files.length) throw Error('Some font files could not be opened. Choose TTF, OTF, WOFF, or WOFF2 files up to 20 MB each.')
+    })
   }
 
   const search = (event: FormEvent<HTMLFormElement>) => {
@@ -282,16 +331,17 @@ export default function FontFinder() {
     void run('Preparing the crop…', async (signal, update) => {
       const prepared = await prepare(text.trim().replace(/\s+/g, ' '), signal, update)
       update('Comparing letter shapes…')
-      const results = await findFontMatches(prepared.sample, prepared.text, signal, prepared.glyphs)
+      const found = await findFontMatches(prepared.sample, prepared.text, signal, prepared.glyphs, installedFonts, fontFiles)
       signal.throwIfAborted()
-      setMatches(results)
+      const { canvas } = prepared.sample
+      setResults({ ...found, reference: { url: canvas.toDataURL(), width: canvas.width, height: canvas.height } })
       setPreviewText(prepared.text)
       setFilter('all')
       setLimit(12)
     })
   }
 
-  const visibleMatches = matches.filter(match => filter === 'all' || (filter === 'installed' ? match.local : !match.local))
+  const visibleMatches = results?.matches.filter(match => filter === 'all' || match.source === filter) ?? []
 
   return (
     <section aria-labelledby="font-finder-heading" className="space-y-5">
@@ -404,30 +454,60 @@ export default function FontFinder() {
               <input id="reference-text" className={`mt-2 ${input}`} value={text} maxLength={80}
                 placeholder="Type the cropped text" aria-describedby="font-text-help" disabled={busy || !source}
                 onChange={event => editText(event.target.value)} />
-              <p id="font-text-help" className="mt-2 text-sm text-slate-600">Leave blank to read the text automatically.</p>
+              <p id="font-text-help" className="mt-2 text-sm text-slate-600">Leave blank to read the text when you search, or use Read text to check it first.</p>
             </div>
-            {!text.trim() && (
-              <label className="block text-sm font-semibold text-slate-800">
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="min-w-40 flex-1 text-sm font-semibold text-slate-800">
                 Text recognition language
                 <select className={`mt-2 ${input}`} value={language} disabled={busy} onChange={event => {
                   setLanguage(event.target.value as FontLanguage)
-                  invalidateSample()
+                  setError('')
+                  if (reference.fromOcr) invalidateSample()
                 }}>
-                  <option value="eng">English</option><option value="ben">Bengali</option>
+                  <option value="auto">Auto (English and বাংলা)</option>
+                  <option value="ben">Bengali (বাংলা)</option>
+                  <option value="eng">English</option>
                 </select>
               </label>
-            )}
+              <button type="button" className={secondary} disabled={busy || !source} onClick={() => {
+                void run('Reading text…', async (signal, update) => { await prepare('', signal, update) })
+              }}>Read text</button>
+            </div>
+            <div className="space-y-2 border-t border-slate-200 pt-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {installedAccess && !installedFonts && <button type="button" className={secondary} disabled={busy}
+                  onClick={enableInstalledFonts}>Include installed fonts</button>}
+                <label className={`relative cursor-pointer focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[#44667e] ${secondary} ${busy ? 'pointer-events-none opacity-40' : ''}`}>
+                  Add font files
+                  <input type="file" className="sr-only" accept=".ttf,.otf,.woff,.woff2" multiple disabled={busy}
+                    onChange={event => { addFontFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} />
+                </label>
+              </div>
+              {(installedFonts || !!fontFiles.length) && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                {installedFonts && <span>{installedFonts.length} installed font faces included</span>}
+                {!!fontFiles.length && <>
+                  <span>{fontFiles.length} font {fontFiles.length === 1 ? 'file' : 'files'} added</span>
+                  <button type="button" className="font-semibold text-[#44667e] hover:underline disabled:opacity-40" disabled={busy}
+                    onClick={() => {
+                      for (const face of addedFaces.current) document.fonts.delete(face)
+                      addedFaces.current.clear()
+                      setFontFiles([])
+                      setResults(undefined)
+                    }}>Clear added fonts</button>
+                </>}
+              </div>}
+            </div>
             <button type="submit" disabled={!source || busy} className={`min-h-11 w-full ${primary}`}>
               {busy ? <LoaderCircle className="animate-spin" size={17} aria-hidden="true" /> : <Search size={17} aria-hidden="true" />}
               {progress || 'Find matching fonts'}
             </button>
-            {source && (text ? !/\p{Script=Bengali}/u.test(text) : language === 'eng') && (
+            {source && (text ? !/\p{Script=Bengali}/u.test(text) : language !== 'ben') && (
               <button type="button" className="text-sm font-semibold text-[#44667e] hover:underline disabled:opacity-40"
                 aria-expanded={review} aria-controls={review ? 'font-character-review' : undefined}
                 disabled={busy} onClick={toggleReview}>{review ? 'Hide character review' : 'Review characters'}</button>
             )}
-            <p className="text-xs text-slate-600">Your image stays in this browser.</p>
-            <div role="status" className="sr-only">{progress || (matches.length ? `${matches.length} font matches found.` : '')}</div>
+            <p className="text-xs text-slate-600">Your image and added font files stay in this browser.</p>
+            <div role="status" className="sr-only">{progress || (results ? `${results.matches.length} font matches found.` : '')}</div>
             {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-800">{error}</p>}
           </form>
         </div>
@@ -480,18 +560,19 @@ export default function FontFinder() {
         </div>
       )}
 
-      {!!matches.length && (
+      {results && (
         <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <h3 className="font-semibold text-slate-900">Closest matches</h3>
-              <p className="mt-0.5 text-sm text-slate-600">Ranked by visual similarity within the available catalog.</p>
+              {!results.googleAvailable && <p className="mt-0.5 text-sm text-slate-600">Google Fonts could not load for this search.</p>}
             </div>
             <label className="text-sm font-semibold text-slate-800">
               Show
               <select className="ml-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 value={filter} onChange={event => { setFilter(event.target.value as MatchFilter); setLimit(12) }}>
-                <option value="all">All matches</option><option value="catalog">Open-source fonts</option><option value="installed">Installed fonts</option>
+                <option value="all">All matches</option>
+                {Object.entries(sourceLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
               </select>
             </label>
           </div>
@@ -502,15 +583,25 @@ export default function FontFinder() {
           {!visibleMatches.length && <p className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">No matches in this filter.</p>}
           {!!visibleMatches.length && <ul className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200">
             {visibleMatches.slice(0, limit).map(match => (
-              <li key={match.name} className="grid min-w-0 items-center gap-2 px-4 py-4 sm:grid-cols-[11rem_minmax(0,1fr)_auto] sm:gap-4">
-                <div>
+              <li key={match.id} className="grid min-w-0 items-start gap-2 px-4 py-4 sm:grid-cols-[11rem_minmax(0,1fr)_auto] sm:gap-4">
+                <div className="min-w-0 break-words">
                   <h4 className="font-semibold text-slate-900">{match.name}</h4>
-                  <p className="mt-0.5 text-xs text-slate-600">{weights[match.weight] ?? match.weight}{match.style === 'italic' ? ' italic' : ''}{match.local ? ' · Installed font' : ''}</p>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    {match.source !== 'file' && `${match.styleLabel || `${weights[match.variant.weight] ?? match.variant.weight}${match.variant.style === 'italic' ? ' italic' : ''}`} · `}
+                    {sourceLabels[match.source]}
+                  </p>
                 </div>
-                <MatchPreview match={match} text={previewText || text} />
-                {!match.local && <a className="inline-flex w-fit items-center gap-1.5 text-sm font-semibold text-[#365b75] hover:underline"
-                  href={`https://fonts.google.com/specimen/${match.name.replaceAll(' ', '+')}`} target="_blank" rel="noreferrer"
-                  aria-label={`Open ${match.name} on Google Fonts`}>Get font <ExternalLink size={14} aria-hidden="true" /></a>}
+                <div className="min-w-0 space-y-2">
+                  <MatchPreview match={match} text={previewText || text} />
+                  <figure className="space-y-1 border-t border-slate-200 pt-2">
+                    <figcaption className="text-xs font-medium text-slate-600">Reference image</figcaption>
+                    <NextImage unoptimized src={results.reference.url} width={results.reference.width} height={results.reference.height}
+                      alt="Cropped text used for matching" className="block h-auto max-h-24 w-auto max-w-full rounded-sm object-contain object-left" />
+                  </figure>
+                </div>
+                {match.href && <a className="inline-flex w-fit items-center gap-1.5 text-sm font-semibold text-[#365b75] hover:underline"
+                  href={match.href} target="_blank" rel="noreferrer"
+                  aria-label={`Get ${match.name}`}>Get font <ExternalLink size={14} aria-hidden="true" /></a>}
               </li>
             ))}
           </ul>}

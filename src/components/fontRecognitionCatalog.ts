@@ -20,11 +20,16 @@ export type CatalogCandidate = {
   weight: number
   style: 'normal' | 'italic'
   faces: CatalogFace[]
-  score?: number
-  common?: boolean
 }
 
-type GlyphSample = { text: string; ink: Uint8ClampedArray; aspect: number; sourceWidth: number; weight: number }
+type GlyphSample = {
+  text: string
+  ink: Uint8ClampedArray
+  aspect: number
+  sourceWidth: number
+  sourceHeight: number
+  weight: number
+}
 const indexPath = '/font-finder/index'
 let catalogRequest: Promise<RecognitionIndex> | undefined
 const shards = new Map<string, Promise<Uint8Array>>()
@@ -85,7 +90,7 @@ const bitCounts = Uint8Array.from({ length: 256 }, (_, value) => bitCount(value)
 const countRow = (row: number) => bitCounts[row & 255] + bitCounts[(row >>> 8) & 255]
 const glyphRow = (data: Uint8Array, offset: number) => data[offset] | (data[offset + 1] << 8)
 
-export async function rankLatinFonts(input: GlyphSample[], signal: AbortSignal) {
+export async function rankLatinFonts(input: GlyphSample[], signal: AbortSignal, approximate: boolean) {
   const catalog = await getCatalog()
   const samples = input.filter(({ text }) => text.length === 1 && catalog.characters.includes(text))
   const glyphs = await Promise.all(samples.map(async ({ text, ink, aspect, sourceWidth, weight }) => {
@@ -96,10 +101,25 @@ export async function rankLatinFonts(input: GlyphSample[], signal: AbortSignal) 
   signal.throwIfAborted()
   const totalWidth = glyphs.reduce((sum, sample) => sum + sample.width, 0)
   const totalWeight = glyphs.reduce((sum, sample) => sum + sample.weight, 0)
+  // Tiny rasters have substantial width quantization. Their raw aspect and
+  // shape errors carry more useful evidence than a stretch fitted to them.
+  const enoughPixels = samples.filter(sample => sample.sourceHeight >= 14).length >= samples.length / 2
+  const robustScoring = glyphs.length >= 3 && enoughPixels
+  const outlierThreshold = robustScoring ? (approximate ? 0.17 : 0.28) : Infinity
+  const outlierWeight = approximate ? 0.32 : 0.65
   const scoreRow = (row: number) => {
     const offset = row * recordSize
-    let error = 0, advance = 0
-    for (const glyph of glyphs) advance += glyph.data[offset + 1]
+    let error = 0, advance = 0, stretch = 0
+    for (const { data, aspect, weight } of glyphs) {
+      advance += data[offset + 1]
+      if (robustScoring) {
+        const delta = aspect - (data[offset] - 128) / 32
+        stretch += weight * Math.max(-0.65, Math.min(0.65, delta))
+      }
+    }
+    // A resized screenshot can stretch every letter by the same amount. Keep
+    // some absolute width evidence so condensed and regular faces differ.
+    stretch = 0.7 * stretch / Math.max(1, totalWeight)
     for (const { data, mask, expanded, aspect, width, weight } of glyphs) {
       let difference = 0, unmatched = 0, coverage = 0
       let before = 0, candidate = glyphRow(data, offset + 2)
@@ -111,10 +131,14 @@ export async function rankLatinFonts(input: GlyphSample[], signal: AbortSignal) 
         before = candidate
         candidate = after
       }
-      const extent = Math.abs((data[offset] - 128) / 32 - aspect)
+      const extent = Math.abs((data[offset] - 128) / 32 + stretch - aspect)
       const relativeWidth = Math.abs(width / totalWidth - data[offset + 1] / Math.max(1, advance))
       const shape = (0.65 * difference + 0.35 * unmatched) / Math.max(1, coverage)
-      error += weight * (shape + 0.18 * Math.min(1, extent) + 0.18 * relativeWidth)
+      // The index stores advance widths, while the crop only shows visible ink.
+      const mismatch = shape + 0.18 * Math.min(1, extent) + 0.06 * relativeWidth
+      // Emphasize the well-aligned letters when some cuts pass through a glyph.
+      const loss = mismatch - (1 - outlierWeight) * Math.max(0, mismatch - outlierThreshold)
+      error += weight * loss
     }
     return error / Math.max(1, totalWeight)
   }
@@ -123,17 +147,18 @@ export async function rankLatinFonts(input: GlyphSample[], signal: AbortSignal) 
   ranked.sort((a, b) => a.score - b.score || (popularity.get(a.row[0]) ?? Infinity) - (popularity.get(b.row[0]) ?? Infinity))
   const shortlist = new Map<string, CatalogCandidate[]>()
   const additional = new Set(commonFamilies)
-  for (const { row: [name, weight, italic, path, min, max], score } of ranked) {
+  const shortlistSize = glyphs.length ? (approximate ? 56 : 44) : 24
+  for (const { row: [name, weight, italic, path, min, max] } of ranked) {
     const common = additional.has(name)
+    const defaultWeights = common ? [300, 400, 500, 700] : [400, 700]
+    if (!glyphs.length && (italic || (min !== max && !defaultWeights.includes(weight)))) continue
     let variants = shortlist.get(name)
     if (!variants) {
-      if (shortlist.size >= (glyphs.length ? 38 : 18) && !common) continue
+      if (shortlist.size >= shortlistSize && !common) continue
       shortlist.set(name, variants = [])
     }
     if (variants.length >= (common ? 4 : 2)) continue
-    const defaultWeights = common ? [300, 400, 500, 700] : [400, 700]
-    if (!glyphs.length && (italic || (min !== max && !defaultWeights.includes(weight)))) continue
-    variants.push({ name, weight, style: italic ? 'italic' : 'normal', faces: [fontFace(path, min, max)], score: glyphs.length ? score : undefined, common })
+    variants.push({ name, weight, style: italic ? 'italic' : 'normal', faces: [fontFace(path, min, max)] })
   }
   return [...shortlist.values()].flat()
 }
