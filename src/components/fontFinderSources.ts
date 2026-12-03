@@ -1,12 +1,11 @@
 import type { CatalogFace } from './fontRecognitionCatalog'
 
-export type FontSource = 'google' | 'independent' | 'installed' | 'file'
+export type FontSource = 'google' | 'independent' | 'installed'
 export type FontVariant = {
   weight: number
   style: 'normal' | 'italic'
   localName?: string
   faces?: CatalogFace[]
-  fileFace?: FontFace
 }
 export type FontCandidate = {
   name: string
@@ -37,20 +36,27 @@ function localCandidate(name: string, localName: string, variant: FontVariant, s
   return { name, family: `Finder local ${identifier}`, source: 'installed', variant: { ...variant, localName }, styleLabel }
 }
 
-export const standardInstalledFonts = [
+const standardInstalledFonts = [
   'Arial', 'Aptos', 'Calibri', 'Cambria', 'Candara', 'Comic Sans MS', 'Consolas', 'Courier New', 'Georgia',
   'Helvetica', 'Helvetica Neue', 'Palatino', 'Segoe UI', 'Tahoma', 'Times New Roman', 'Trebuchet MS', 'Verdana',
   'Kohinoor Bangla', 'Bangla MN', 'Bangla Sangam MN', 'Nirmala UI', 'Vrinda', 'Kalpurush', 'SolaimanLipi', 'Siyam Rupali',
 ].flatMap(name => standardStyles.map(({ label, weight, style }) =>
   localCandidate(name, label === 'Regular' ? name : `${name} ${label}`, { weight, style })))
 
-export function canSearchInstalledFonts() {
-  return typeof window !== 'undefined' && typeof (window as FontAccessWindow).queryLocalFonts === 'function'
-}
-
 export async function getInstalledFonts() {
-  const fonts = await (window as FontAccessWindow).queryLocalFonts?.()
-  if (!fonts?.length) throw Error('The browser did not provide any installed fonts.')
+  let fonts: InstalledFont[] | undefined
+  let timeout: number | undefined
+  try {
+    const request = (window as FontAccessWindow).queryLocalFonts?.()
+    if (!request) return standardInstalledFonts
+    const deadline = new Promise<undefined>(resolve => { timeout = window.setTimeout(() => resolve(undefined), 4000) })
+    fonts = await Promise.race([request, deadline])
+  } catch {
+    return standardInstalledFonts
+  } finally {
+    window.clearTimeout(timeout)
+  }
+  if (!fonts?.length) return standardInstalledFonts
   return [...new Map(fonts.map(font => [font.postscriptName, font])).values()].map(font => {
     const label = font.style.toLowerCase().replace(/[-_]/g, ' ')
     const weight = installedWeights.find(([pattern]) => pattern.test(label))?.[1] ?? 400
@@ -75,13 +81,3 @@ export const independentFonts: FontCandidate[] = [
     }
   })),
 ]
-
-let nextFileId = 0
-
-export async function loadFontFile(file: File): Promise<FontCandidate> {
-  if (!/\.(?:ttf|otf|woff2?)$/i.test(file.name) || !file.size || file.size > 20 * 1024 * 1024) throw Error('Invalid font file')
-  const name = file.name.replace(/\.[^.]+$/, '')
-  const family = `Finder file ${++nextFileId}`
-  const fileFace = await new FontFace(family, await file.arrayBuffer()).load()
-  return { name, family, source: 'file', variant: { weight: 400, style: 'normal', fileFace } }
-}

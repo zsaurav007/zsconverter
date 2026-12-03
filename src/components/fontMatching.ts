@@ -1,9 +1,12 @@
 import type { PercentCrop } from 'react-image-crop'
+import type { RecognizeResult } from 'tesseract.js'
 import { indexedGlyphSize, listBengaliFonts, rankLatinFonts } from './fontRecognitionCatalog'
-import { independentFonts, kalpurush, standardInstalledFonts, type FontCandidate, type FontVariant } from './fontFinderSources'
+import { independentFonts, kalpurush, type FontCandidate, type FontVariant } from './fontFinderSources'
+import type { WebsiteFontPreview } from './fontFinderWebFonts'
 import { cleanFontInk, straightenFontInk, type SampleInk } from './fontSampleInk'
 
-export type FontMatch = FontCandidate & { id: string; score: number }
+type RankedFont = { id: string; score: number }
+export type FontMatch = (FontCandidate | WebsiteFontPreview) & RankedFont
 export type FontLanguage = 'auto' | 'eng' | 'ben'
 export type FontGlyph = { left: number; right: number; text: string; spaceAfter?: boolean }
 
@@ -274,6 +277,39 @@ function sourceMask({ values, width, height, threshold }: SampleInk) {
   return mask
 }
 
+function bengaliWordSamples(ink: SampleInk, text: string, lineHeight: number) {
+  const words = text.split(/\s+/u)
+  if (words.length < 2) return []
+  const coverage = columnCoverage(ink)
+  const left = coverage.findIndex(value => value > 0)
+  const right = coverage.findLastIndex(value => value > 0) + 1
+  const gaps: { size: number; center: number }[] = []
+  for (let x = left + 1; x < right; x++) {
+    if (coverage[x]) continue
+    const start = x
+    while (x < right && !coverage[x]) x++
+    const size = x - start
+    if (size >= Math.max(2, lineHeight * 0.1)) gaps.push({ size, center: start + Math.floor(size / 2) })
+  }
+  gaps.sort((a, b) => b.size - a.size)
+  const lastWordGap = gaps[words.length - 2]
+  if (!lastWordGap || lastWordGap.size < (gaps[words.length - 1]?.size ?? 0) * 1.25) return []
+  const boundaries = [left, ...gaps.slice(0, words.length - 1).map(gap => gap.center).sort((a, b) => a - b), right]
+  return words.flatMap((word, index) => {
+    const start = boundaries[index], end = boundaries[index + 1]
+    const width = end - start
+    const values = new Uint8Array(width * ink.height)
+    for (let y = 0; y < ink.height; y++) {
+      values.set(ink.values.subarray(y * ink.width + start, y * ink.width + end), y * width)
+    }
+    const columns = Math.max(40, Math.min(168, Math.round(width / lineHeight * 36)))
+    const mask = normalizeInk(values, width, ink.height, ink.threshold, columns, 42, 1)
+    if (!mask) return []
+    const weight = Math.sqrt(mask.sourceWidth) * (/\p{Script=Bengali}/u.test(word) ? 1 : 0.35)
+    return [{ text: word, mask, weight }]
+  })
+}
+
 function fontRule(family: string, variant: FontVariant, pixels = 80) {
   return `${variant.style} ${variant.weight} ${pixels}px "${family}"`
 }
@@ -320,9 +356,81 @@ function maskDistance(a: Mask, b: Mask, stretch = 0) {
   return inkDistance(a, b) + 0.13 * Math.min(1, Math.abs(Math.log(a.aspect / b.aspect) - stretch))
 }
 
+function wordMatchDistance(
+  words: ReturnType<typeof bengaliWordSamples>, lineHeight: number, expectedHeight: number,
+  expectedWord: (word: typeof words[number], index: number) => Mask | undefined,
+) {
+  let distance = 0, total = 0
+  for (const [index, word] of words.entries()) {
+    const expected = expectedWord(word, index)
+    if (!expected) continue
+    const { mask, weight } = word
+    const heightRatio = (mask.sourceHeight / lineHeight) / (expected.sourceHeight / expectedHeight)
+    distance += weight * (maskDistance(mask, expected) + 0.08 * Math.min(1, Math.abs(Math.log(heightRatio))))
+    total += weight
+  }
+  return total ? distance / total : Infinity
+}
+
+async function findWebsiteMatches(text: string, source: Mask, words: ReturnType<typeof bengaliWordSamples>, signal: AbortSignal) {
+  let previews: WebsiteFontPreview[]
+  try {
+    const response = await fetch('/api/font-finder/web-fonts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(7800)]),
+    })
+    if (!response.ok) return []
+    previews = await response.json() as WebsiteFontPreview[]
+  } catch {
+    return []
+  }
+
+  const rendered = await Promise.all(previews.map(async (font): Promise<FontMatch | undefined> => {
+    const { url, width, height } = font.websitePreview
+    const image = new Image()
+    image.src = url
+    await image.decode().catch(() => {})
+    if (signal.aborted || !image.naturalWidth) return
+    const ctx = canvasContext(width, height, true)
+    ctx.drawImage(image, 0, 0)
+    const rgba = ctx.getImageData(0, 0, width, height).data
+    const values = Uint8Array.from({ length: width * height }, (_, index) => rgba[index * 4 + 3])
+    const threshold = 123
+    const reference = normalizeInk(values, width, height, threshold, source.width, source.height)
+    if (!reference) return
+    let score = maskDistance(source, reference)
+    if (words.length >= 2) {
+      const expected = bengaliWordSamples({ values, width, height, threshold }, text, reference.sourceHeight)
+      if (expected.length === words.length) {
+        const distance = wordMatchDistance(words, source.sourceHeight, reference.sourceHeight, ({ mask, text: word }, index) => {
+          if (word !== expected[index].text) return
+          const { mask: target } = expected[index]
+          return {
+            ...target, ink: resizeMaskInk(target, mask.width, mask.height), width: mask.width, height: mask.height,
+          }
+        })
+        score = Math.min(score, distance * 0.88 + score * 0.12)
+      }
+    }
+    return { ...font, id: `${font.source}/${font.name.toLowerCase()}`, score }
+  }))
+  return rendered.filter(match => match !== undefined)
+}
+
+function resizeMaskInk(mask: Mask, width: number, height: number) {
+  if (mask.width === width && mask.height === height) return mask.ink
+  const source = canvasContext(mask.width, mask.height)
+  const pixels = source.createImageData(mask.width, mask.height)
+  for (const [index, value] of mask.ink.entries()) pixels.data[index * 4 + 3] = value
+  source.putImageData(pixels, 0, 0)
+  const target = canvasContext(width, height, true)
+  target.drawImage(source.canvas, 0, 0, width, height)
+  const { data } = target.getImageData(0, 0, width, height)
+  return Uint8ClampedArray.from({ length: width * height }, (_, index) => data[index * 4 + 3])
+}
+
 export async function loadFontMatchPreview({ family, variant }: FontCandidate, text: string) {
-  const { style, weight, localName, faces, fileFace } = variant
-  if (fileFace) return document.fonts.has(fileFace)
+  const { style, weight, localName, faces } = variant
   const parts = localName ? [{ range: String(weight), source: `local(${CSS.escape(localName)})`, unicodeRange: undefined }] : (faces ?? [])
     .filter(face => !face.unicodeRange || !face.unicodeRange.startsWith('U+0000') || /[\p{Script=Latin}\d]/u.test(text))
     .map(face => ({ ...face, source: `url("${face.url}")` }))
@@ -393,7 +501,7 @@ function indexMask(sample: ReturnType<typeof confirmedMasks>[number]) {
 
 export async function findFontMatches(
   context: CanvasRenderingContext2D, text: string, signal: AbortSignal, glyphs: FontGlyph[],
-  installed: FontCandidate[] | undefined, files: FontCandidate[],
+  installed: Promise<FontCandidate[]>,
 ) {
   if (!/^[\p{Script=Latin}\p{Script=Bengali}\p{Mark}\p{Number}\p{Punctuation}\p{Symbol}\s\u200c\u200d]+$/u.test(text)) {
     throw new Error('Use a line of English or Bengali text.')
@@ -406,28 +514,35 @@ export async function findFontMatches(
   const bengali = /\p{Script=Bengali}/u.test(text)
   const aligned = bengali ? { glyphs: [], approximate: false } : alignGlyphs(ink, text, glyphs)
   const samples = confirmedMasks(ink, aligned.glyphs)
+  const words = bengali ? bengaliWordSamples(ink, text, source.sourceHeight) : []
+  const websiteRequest = findWebsiteMatches(text, source, words, signal).catch(() => [])
   const partial = aligned.glyphs === glyphs && glyphs.some(glyph => !glyph.text)
   const googleCatalog = bengali ? listBengaliFonts() : rankLatinFonts(samples.map(indexMask), signal, aligned.approximate)
-  const extras = [...(bengali ? [kalpurush] : independentFonts), ...(installed ?? standardInstalledFonts), ...files]
   const canLoad = (candidate: FontCandidate) => loadFontMatchPreview(candidate, text).catch(() => false)
-  const localRequest = Promise.all(extras.map(canLoad))
-  const catalog = await googleCatalog.catch(() => [])
+  const localRequest = installed.then(async fonts => {
+    signal.throwIfAborted()
+    const candidates = [...(bengali ? [kalpurush] : independentFonts), ...fonts]
+    return { candidates, loaded: await Promise.all(candidates.map(canLoad)) }
+  })
+  const googleRequest = googleCatalog.catch(() => []).then(async catalog => {
+    signal.throwIfAborted()
+    const candidates = catalog.map(({ name, faces, style, weight }): FontCandidate => ({
+      name, family: `Finder Google ${name}`, variant: { faces, style, weight }, source: 'google',
+      href: `https://fonts.google.com/specimen/${encodeURIComponent(name).replaceAll('%20', '+')}`,
+    }))
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<false>(resolve => { timeout = setTimeout(() => resolve(false), 4500) })
+    try {
+      const loaded = await Promise.all(candidates.map(candidate => Promise.race([canLoad(candidate), deadline])))
+      return { candidates, loaded }
+    } finally {
+      clearTimeout(timeout)
+    }
+  })
+  const [local, google] = await Promise.all([localRequest, googleRequest])
   signal.throwIfAborted()
-  const indexed = catalog.map(({ name, faces, style, weight }): FontCandidate => ({
-    name, family: `Finder Google ${name}`, variant: { faces, style, weight }, source: 'google',
-    href: `https://fonts.google.com/specimen/${encodeURIComponent(name).replaceAll('%20', '+')}`,
-  }))
-  let timeout: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<false>(resolve => { timeout = setTimeout(() => resolve(false), 4500) })
-  let loaded: boolean[]
-  try {
-    const googleRequest = Promise.all(indexed.map(candidate => Promise.race([canLoad(candidate), deadline])))
-    loaded = (await Promise.all([localRequest, googleRequest])).flat()
-  } finally {
-    clearTimeout(timeout)
-  }
-  signal.throwIfAborted()
-  const candidates = [...extras, ...indexed]
+  const candidates = [...local.candidates, ...google.candidates]
+  const loaded = [...local.loaded, ...google.loaded]
   const hasCoverage = coverageCheck(text, bengali && loaded[0])
   const compareFace = (family: string, variant: FontVariant, reference: Mask, checkNearbySizes = false) => {
     const pixels = Math.max(9, Math.min(180, Math.round(80 * source.sourceHeight / reference.sourceHeight)))
@@ -450,6 +565,11 @@ export async function findFontMatches(
       const heightPenalty = sized ? 0.12 * Math.abs(Math.log(sized.sourceHeight / source.sourceHeight)) : 0
       const fallback = includeReference ? maskDistance(source, reference, stretch) : Infinity
       let wholeLine = Math.min(fallback, sized ? maskDistance(source, sized, stretch) + heightPenalty : Infinity)
+      if (sized && words.length >= 2) {
+        // Render and compare entire words so conjuncts and vowel marks keep their shaping.
+        const fitted = wordMatchDistance(words, source.sourceHeight, sized.sourceHeight, ({ text, mask }) => renderedMask(rule, text, mask)) + heightPenalty
+        wholeLine = Math.min(wholeLine, fitted * 0.88 + wholeLine * 0.12)
+      }
       if (sized && gaps >= 2 && !bengali && !partial) {
         const spacing = (source.aspect * sized.sourceHeight / Math.exp(stretch) - sized.sourceWidth) / gaps
         if (Math.abs(spacing) >= 0.35 && Math.abs(spacing) <= size * 0.35) {
@@ -474,7 +594,7 @@ export async function findFontMatches(
     const nearby = [-2, -1, 1, 2].filter(offset => pixels + offset >= 8)
     return Math.min(score, ...nearby.map(offset => scoreAtSize(pixels + offset, false)))
   }
-  const bestByFamily = new Map<string, FontMatch>()
+  const bestByFamily = new Map<string, FontCandidate & RankedFont>()
   const batchPause = async () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     signal.throwIfAborted()
@@ -482,7 +602,7 @@ export async function findFontMatches(
   const prepared: { candidate: FontCandidate; reference: Mask; distance: number }[] = []
   for (const [index, candidate] of candidates.entries()) {
     if (index % 24 === 0) await batchPause()
-    if (!loaded[index] || ((candidate.source === 'installed' || candidate.source === 'file') && !hasCoverage(candidate))) continue
+    if (!loaded[index] || (candidate.source === 'installed' && !hasCoverage(candidate))) continue
     const reference = renderedMask(fontRule(candidate.family, candidate.variant), text, source)
     if (reference) prepared.push({ candidate, reference, distance: maskDistance(source, reference) })
   }
@@ -491,7 +611,7 @@ export async function findFontMatches(
   for (const [index, { candidate, reference }] of byDistance.entries()) {
     if (index % 12 === 0) await batchPause()
     const { name, source: sourceName, family, variant } = candidate
-    const id = sourceName === 'file' ? family : `${sourceName}/${name.toLowerCase()}`
+    const id = `${sourceName}/${name.toLowerCase()}`
     if (sourceName === 'installed') {
       const variants = installedShortlist.get(id) ?? 0
       if ((!variants && installedShortlist.size >= 40) || variants >= 3) continue
@@ -515,14 +635,89 @@ export async function findFontMatches(
       if (score < (bestByFamily.get(id)?.score ?? Infinity)) bestByFamily.set(id, { ...match, variant: adjusted, score })
     }
   }
-  if (!bestByFamily.size) throw Error('No fonts could be compared. Check your connection or add a font file.')
-  const sourceCounts = new Map<FontCandidate['source'], number>()
-  const matches = [...bestByFamily.values()].sort((a, b) => a.score - b.score).filter(match => {
+  const websiteMatches = await websiteRequest
+  signal.throwIfAborted()
+  const ranked = [...bestByFamily.values(), ...websiteMatches].sort((a, b) => a.score - b.score)
+  if (!ranked.length) throw Error('No fonts could be compared. Check your connection and try again.')
+  const sourceCounts = new Map<FontMatch['source'], number>()
+  const familyIds = new Set<string>()
+  const matches = ranked.filter(match => {
+    if (familyIds.has(match.id)) return false
+    familyIds.add(match.id)
     const count = sourceCounts.get(match.source) ?? 0
     sourceCounts.set(match.source, count + 1)
     return count < 30
   })
-  return { matches, googleAvailable: sourceCounts.has('google') }
+  return { matches, googleAvailable: sourceCounts.has('google'), websitesAvailable: websiteMatches.length > 0 }
+}
+
+const ocrPadding = 12
+
+function ocrImage(
+  { values, width, height, threshold }: SampleInk, targetHeight: number, trim: boolean, binary = false,
+) {
+  let left = 0, right = width, top = 0, bottom = height
+  if (trim) {
+    left = width
+    right = 0
+    top = height
+    bottom = 0
+    for (let i = 0; i < values.length; i++) {
+      if (values[i] < threshold) continue
+      const x = i % width, y = Math.floor(i / width)
+      left = Math.min(left, x)
+      right = Math.max(right, x + 1)
+      top = Math.min(top, y)
+      bottom = Math.max(bottom, y + 1)
+    }
+    left = Math.max(0, left - 1)
+    top = Math.max(0, top - 1)
+    right = Math.min(width, right + 1)
+    bottom = Math.min(height, bottom + 1)
+  }
+  const w = right - left, h = bottom - top
+  const scale = Math.min(trim ? 5 : 3, 2200 / w, Math.max(1, targetHeight / h))
+  const input = canvasContext(Math.round(w * scale) + 2 * ocrPadding, Math.round(h * scale) + 2 * ocrPadding)
+  input.fillStyle = '#fff'
+  input.fillRect(0, 0, input.canvas.width, input.canvas.height)
+  const peak = Math.max(threshold, contrastPeak(values))
+  const grayscale = canvasContext(width, height)
+  const pixels = grayscale.createImageData(width, height)
+  for (let i = 0; i < values.length; i++) {
+    const value = binary ? (values[i] >= threshold ? 0 : 255) : 255 - Math.min(255, values[i] * 255 / peak)
+    pixels.data.fill(value, i * 4, i * 4 + 3)
+    pixels.data[i * 4 + 3] = 255
+  }
+  grayscale.putImageData(pixels, 0, 0)
+  const scaledWidth = input.canvas.width - 2 * ocrPadding
+  input.drawImage(grayscale.canvas, left, top, w, h, ocrPadding, ocrPadding, scaledWidth, input.canvas.height - 2 * ocrPadding)
+  return { canvas: input.canvas, cropX: (x: number) => left + (x - ocrPadding) * w / scaledWidth }
+}
+
+function reviewOcr(data: RecognizeResult['data'], cropX: (x: number) => number, coverage: Uint16Array, language: FontLanguage) {
+  const text = data.text.normalize('NFC').trim().replace(/\s+/gu, ' ')
+  const words = (data.blocks ?? []).flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines.flatMap(line => line.words)))
+  const marked = new Uint8Array(coverage.length)
+  let weakest = 100
+  for (const { bbox, confidence } of words) {
+    const left = Math.max(0, Math.floor(cropX(bbox.x0)))
+    const right = Math.min(coverage.length, Math.ceil(cropX(bbox.x1)))
+    marked.fill(1, left, right)
+    weakest = Math.min(weakest, confidence)
+  }
+  let covered = 0, total = 0
+  for (const [x, count] of coverage.entries()) {
+    total += count
+    covered += count * marked[x]
+  }
+  const fraction = covered / Math.max(1, total)
+  const bengali = /\p{Script=Bengali}/u.test(text)
+  const valid = /[\p{Letter}\p{Number}]/u.test(text) && (language !== 'ben' || bengali || !/\p{Letter}/u.test(text))
+  return {
+    text, words, cropX, bengali,
+    score: valid ? data.confidence * 0.8 + weakest * 0.2 - 90 * (1 - fraction) : -Infinity,
+    confident: valid && data.confidence >= 93 && weakest >= 85 && fraction >= 0.95,
+  }
 }
 
 export async function readFontText(
@@ -530,21 +725,8 @@ export async function readFontText(
 ) {
   const { createWorker, OEM, PSM } = await import('tesseract.js')
   signal.throwIfAborted()
-  const { values: contrast, width, height, threshold } = straightenFontInk(sampleInk(crop))
-  const scale = Math.min(3, 2200 / width, Math.max(1, 90 / height))
-  const input = canvasContext(Math.round(width * scale) + 24, Math.round(height * scale) + 24)
-  input.fillStyle = '#fff'
-  input.fillRect(0, 0, input.canvas.width, input.canvas.height)
-  const peak = Math.max(threshold, contrastPeak(contrast))
-  const pixels = crop.createImageData(width, height)
-  for (let i = 0; i < contrast.length; i++) {
-    const value = 255 - Math.min(255, contrast[i] * 255 / peak)
-    pixels.data.fill(value, i * 4, i * 4 + 3)
-    pixels.data[i * 4 + 3] = 255
-  }
-  const grayscale = canvasContext(width, height)
-  grayscale.putImageData(pixels, 0, 0)
-  input.drawImage(grayscale.canvas, 12, 12, input.canvas.width - 24, input.canvas.height - 24)
+  const ink = straightenFontInk(sampleInk(crop))
+  const coverage = columnCoverage(ink)
 
   let worker: Awaited<ReturnType<typeof createWorker>> | undefined
   let finished = false
@@ -573,16 +755,36 @@ export async function readFontText(
     const engine = worker
     const recognition = (async () => {
       await engine.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE })
-      const { data } = await engine.recognize(input.canvas, {}, { text: true, blocks: language !== 'ben' })
-      const text = data.text.normalize('NFC').trim().replace(/\s+/g, ' ')
-      if (/\p{Script=Bengali}/u.test(text)) return { text, glyphs: [] }
+      const recognize = async (height: number, trim = false, binary = false) => {
+        const { canvas, cropX } = ocrImage(ink, height, trim, binary)
+        const { data } = await engine.recognize(canvas, {}, { text: true, blocks: true })
+        return reviewOcr(data, cropX, coverage, language)
+      }
+      let best = await recognize(90)
+      if (language !== 'eng' && !best.confident) {
+        // A tighter crop and a different pixel size can recover conjuncts and mixed-script words.
+        const attempts = [best]
+        for (const [height, binary] of [[53, false], [76, false], [88, false], [76, true]] as const) {
+          signal.throwIfAborted()
+          const candidate = await recognize(height, true, binary)
+          attempts.push(candidate)
+          if (candidate.confident && candidate.score > best.score + 4) break
+        }
+        const agreement = new Map<string, number>()
+        for (const { text } of attempts) agreement.set(text, (agreement.get(text) ?? 0) + 1)
+        const score = (attempt: typeof best) => attempt.score + 3 * ((agreement.get(attempt.text) ?? 1) - 1)
+        for (const candidate of attempts.slice(1)) {
+          if (score(candidate) > score(best)) best = candidate
+        }
+      }
+      const { text, words, cropX, bengali } = best
+      if (bengali) return { text, glyphs: [] }
       if (language === 'ben' && /\p{Letter}/u.test(text)) {
         throw new Error('No Bengali letters were recognized. Crop around one line of Bengali text or type it in.')
       }
-      const words = (data.blocks ?? []).flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines.flatMap(line => line.words)))
       const glyphs = words.flatMap(word => word.symbols.map((symbol, position) => ({
-        left: Math.max(0, Math.floor((symbol.bbox.x0 - 12) * width / (input.canvas.width - 24))),
-        right: Math.min(width, Math.ceil((symbol.bbox.x1 - 12) * width / (input.canvas.width - 24))),
+        left: Math.max(0, Math.floor(cropX(symbol.bbox.x0))),
+        right: Math.min(ink.width, Math.ceil(cropX(symbol.bbox.x1))),
         text: symbol.text.trim(),
         spaceAfter: position === word.symbols.length - 1,
       }))).filter(glyph => glyph.right - glyph.left >= 2 && glyph.text)
